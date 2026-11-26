@@ -1,0 +1,1598 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Niubia — 本地编码代理原生工作台 | Local Agent Workbench</title>
+  <meta name="description" content="纯本地、零遥测的 Rust + GPUI 多编码代理桌面工作台。统一调度 Codex、Grok、Kiro、Antigravity 与 ZCode，每会话独立 Git Worktree、隐藏检查点与内置 Diff/Commit。" />
+  <meta name="theme-color" content="#0B0C0F" />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="https://niubia.bond/" />
+  <meta property="og:title" content="Niubia — 本地编码代理原生工作台" />
+  <meta property="og:description" content="无 Electron，无常驻 Node，零遥测。用单个 Rust + GPUI 进程调度 Codex、Grok、Kiro、Antigravity 与 ZCode。" />
+  <meta property="og:image" content="https://niubia.bond/images/chat-diff-dark.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Niubia — Local Agent Workbench" />
+  <meta name="twitter:description" content="Native Rust + GPUI desktop workbench for Codex, Grok, Kiro, Antigravity & ZCode. Isolated Git worktrees, hidden checkpoints, zero telemetry." />
+  <meta name="twitter:image" content="https://niubia.bond/images/chat-diff-dark.png" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="canonical" href="https://niubia.bond/" />
+  <style>
+    :root {
+      --canvas: #0B0C0F;
+      --recessed: #08090B;
+      --surface: #121419;
+      --surface-hover: #171A21;
+      --surface-alt: #0E1014;
+      --border: rgba(255, 255, 255, 0.068);
+      --border-strong: rgba(255, 255, 255, 0.13);
+      --grid-line: rgba(255, 255, 255, 0.028);
+      --ink: #ECEEF3;
+      --ink-secondary: #A6ACB9;
+      --ink-muted: #666C7B;
+      --accent: #D9A05B;
+      --accent-hover: #E5B272;
+      --accent-soft: rgba(217, 160, 91, 0.11);
+      --accent-border: rgba(217, 160, 91, 0.34);
+      --primary-bg: #D9A05B;
+      --primary-ink: #0B0C0F;
+      --primary-hover: #E5B272;
+      --codex: #34D399;
+      --grok: #60A5FA;
+      --kiro: #A78BFA;
+      --agy: #38BDF8;
+      --zcode: #FBBF24;
+      --ok: #55D9A5;
+      --danger: #F27474;
+      --shadow-frame: 0 28px 72px -24px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(255, 255, 255, 0.08);
+      --font-sans: "Noto Sans SC", "Inter", "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+      --font-mono: "Cascadia Mono", "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+      --max-w: 1160px;
+    }
+
+    html[data-theme="light"] {
+      --canvas: #F8F8F6;
+      --recessed: #F1F1EE;
+      --surface: #FFFFFF;
+      --surface-hover: #ECECE7;
+      --surface-alt: #F3F3EF;
+      --border: rgba(20, 21, 26, 0.085);
+      --border-strong: rgba(20, 21, 26, 0.16);
+      --grid-line: rgba(20, 21, 26, 0.036);
+      --ink: #14151A;
+      --ink-secondary: #4B505C;
+      --ink-muted: #767C89;
+      --accent: #A86E28;
+      --accent-hover: #8E5B1E;
+      --accent-soft: rgba(168, 110, 40, 0.09);
+      --accent-border: rgba(168, 110, 40, 0.30);
+      --primary-bg: #181A20;
+      --primary-ink: #FFFFFF;
+      --primary-hover: #2B2E38;
+      --codex: #059669;
+      --grok: #2563EB;
+      --kiro: #7C3AED;
+      --agy: #0284C7;
+      --zcode: #D97706;
+      --ok: #0E9F6E;
+      --danger: #D62845;
+      --shadow-frame: 0 24px 56px -22px rgba(20, 21, 26, 0.22), 0 0 0 1px rgba(20, 21, 26, 0.12);
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+      border-radius: 0 !important;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      background: var(--canvas);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    body {
+      margin: 0;
+      background: var(--canvas);
+      color: var(--ink);
+      font-size: 14px;
+      line-height: 1.65;
+      overflow-x: hidden;
+    }
+
+    a {
+      color: inherit;
+      text-decoration: none;
+    }
+
+    button {
+      font: inherit;
+      color: inherit;
+      cursor: pointer;
+    }
+
+    .container {
+      width: 100%;
+      max-width: var(--max-w);
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Topbar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      height: 54px;
+      background: color-mix(in srgb, var(--recessed) 90%, transparent);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .topbar-inner {
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    .brand-box {
+      width: 24px;
+      height: 24px;
+      display: grid;
+      place-items: center;
+      background: var(--surface);
+      border: 1px solid var(--accent-border);
+    }
+
+    .brand-name {
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+    }
+
+    .brand-ver {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--accent);
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      padding: 1px 6px;
+      line-height: 1.5;
+    }
+
+    .nav {
+      display: flex;
+      align-items: center;
+      gap: 24px;
+    }
+
+    .nav a {
+      font-size: 13px;
+      color: var(--ink-secondary);
+      transition: color 0.14s ease;
+    }
+
+    .nav a:hover {
+      color: var(--ink);
+    }
+
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .icon-btn {
+      height: 30px;
+      padding: 0 9px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--ink-secondary);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+    }
+
+    .icon-btn:hover {
+      background: var(--surface-hover);
+      color: var(--ink);
+      border-color: var(--border-strong);
+    }
+
+    .lang-switch {
+      display: inline-flex;
+      align-items: stretch;
+      height: 30px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+    }
+
+    .lang-opt {
+      padding: 0 8px;
+      border: none;
+      background: transparent;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      color: var(--ink-muted);
+      transition: background 0.14s ease, color 0.14s ease;
+    }
+
+    .lang-opt + .lang-opt {
+      border-left: 1px solid var(--border);
+    }
+
+    .lang-opt:hover {
+      color: var(--ink);
+      background: var(--surface-hover);
+    }
+
+    .lang-opt.active {
+      color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .btn {
+      height: 38px;
+      padding: 0 18px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      border: 1px solid transparent;
+      transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+      white-space: nowrap;
+    }
+
+    .btn-sm {
+      height: 30px;
+      padding: 0 12px;
+      font-size: 12px;
+    }
+
+    .btn-primary {
+      background: var(--primary-bg);
+      color: var(--primary-ink);
+      border-color: var(--primary-bg);
+    }
+
+    .btn-primary:hover {
+      background: var(--primary-hover);
+      border-color: var(--primary-hover);
+    }
+
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--ink);
+      border-color: var(--border-strong);
+    }
+
+    .btn-secondary:hover {
+      background: var(--surface-hover);
+      border-color: var(--accent-border);
+    }
+
+    /* Drafting Grid Hero */
+    .hero {
+      position: relative;
+      padding: 68px 0 72px;
+      border-bottom: 1px solid var(--border);
+      background-image:
+        linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+        linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+      background-size: 40px 40px;
+      background-position: top center;
+    }
+
+    .hero-head {
+      max-width: 780px;
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      letter-spacing: 0.11em;
+      text-transform: uppercase;
+      color: var(--accent);
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      padding: 4px 10px;
+      margin-bottom: 22px;
+    }
+
+    .eyebrow-sq {
+      width: 6px;
+      height: 6px;
+      background: var(--accent);
+      display: inline-block;
+    }
+
+    .hero h1 {
+      margin: 0 0 18px;
+      font-size: clamp(34px, 5vw, 56px);
+      line-height: 1.12;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      color: var(--ink);
+    }
+
+    .hero h1 .hl {
+      color: var(--accent);
+    }
+
+    .hero-sub {
+      margin: 0 0 28px;
+      max-width: 640px;
+      font-size: 15.5px;
+      line-height: 1.72;
+      color: var(--ink-secondary);
+    }
+
+    .hero-cta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 36px;
+    }
+
+    .cta-meta {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--ink-muted);
+      margin-left: 6px;
+    }
+
+    /* Hard Spec Strip */
+    .spec-strip {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      margin-bottom: 42px;
+    }
+
+    .spec-cell {
+      padding: 14px 18px;
+      border-right: 1px solid var(--border);
+      min-width: 0;
+    }
+
+    .spec-cell:last-child {
+      border-right: none;
+    }
+
+    .spec-val {
+      font-family: var(--font-mono);
+      font-size: 17px;
+      font-weight: 700;
+      color: var(--ink);
+      letter-spacing: -0.02em;
+      margin-bottom: 2px;
+    }
+
+    .spec-val span {
+      color: var(--accent);
+    }
+
+    .spec-lbl {
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+
+    /* Interactive App Showcase */
+    .showcase-wrap {
+      position: relative;
+      background: var(--recessed);
+      border: 1px solid var(--border-strong);
+      box-shadow: var(--shadow-frame);
+    }
+
+    .showcase-wrap::before,
+    .showcase-wrap::after {
+      content: "+";
+      position: absolute;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1;
+      color: var(--accent);
+      opacity: 0.65;
+      pointer-events: none;
+    }
+
+    .showcase-wrap::before { top: -18px; left: -1px; }
+    .showcase-wrap::after { bottom: -18px; right: -1px; }
+
+    .showcase-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 0 14px;
+      min-height: 40px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+
+    .showcase-tabs {
+      display: flex;
+      align-items: stretch;
+      gap: 2px;
+    }
+
+    .tab-btn {
+      position: relative;
+      height: 40px;
+      padding: 0 14px;
+      background: transparent;
+      border: none;
+      border-bottom: 2px solid transparent;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--ink-muted);
+      transition: color 0.14s ease, border-color 0.14s ease;
+    }
+
+    .tab-btn:hover {
+      color: var(--ink);
+    }
+
+    .tab-btn.active {
+      color: var(--ink);
+      border-bottom-color: var(--accent);
+    }
+
+    .showcase-caption {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-muted);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .live-dot {
+      width: 6px;
+      height: 6px;
+      background: var(--ok);
+      display: inline-block;
+    }
+
+    .showcase-stage {
+      position: relative;
+      background: var(--recessed);
+      overflow: hidden;
+      aspect-ratio: 1280 / 820;
+    }
+
+    .showcase-stage img {
+      width: 100%;
+      height: 100%;
+      display: block;
+      object-fit: cover;
+    }
+
+    /* Section Commons */
+    section.block {
+      padding: 72px 0;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .section-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 24px;
+      margin-bottom: 32px;
+      flex-wrap: wrap;
+    }
+
+    .section-kicker {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--accent);
+      margin-bottom: 8px;
+    }
+
+    .section-title {
+      margin: 0;
+      font-size: clamp(22px, 2.8vw, 30px);
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      line-height: 1.22;
+    }
+
+    .section-desc {
+      margin: 0;
+      max-width: 460px;
+      font-size: 13.5px;
+      color: var(--ink-secondary);
+    }
+
+    /* 5-Agent Ledger */
+    .agents-grid {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      border-top: 1px solid var(--border-strong);
+      border-left: 1px solid var(--border-strong);
+      background: var(--surface);
+    }
+
+    .agent-card {
+      padding: 20px 18px;
+      border-right: 1px solid var(--border-strong);
+      border-bottom: 1px solid var(--border-strong);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      transition: background 0.14s ease;
+    }
+
+    .agent-card:hover {
+      background: var(--surface-hover);
+    }
+
+    .agent-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .agent-name-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .agent-dot {
+      width: 7px;
+      height: 7px;
+      flex-shrink: 0;
+    }
+
+    .agent-name {
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .agent-badge {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--ink-muted);
+      border: 1px solid var(--border);
+      padding: 1px 5px;
+      background: var(--surface-alt);
+    }
+
+    .agent-rows {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      margin-top: auto;
+      padding-top: 8px;
+      border-top: 1px solid var(--border);
+    }
+
+    .agent-kv {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+      font-size: 11.5px;
+    }
+
+    .agent-k {
+      color: var(--ink-muted);
+      flex-shrink: 0;
+    }
+
+    .agent-v {
+      font-family: var(--font-mono);
+      color: var(--ink-secondary);
+      text-align: right;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .agent-v.ok { color: var(--ok); }
+    .agent-v.warn { color: var(--accent); }
+
+    /* Engineering Pillars 2x2 */
+    .pillars-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      border-top: 1px solid var(--border-strong);
+      border-left: 1px solid var(--border-strong);
+      background: var(--surface);
+    }
+
+    .pillar {
+      padding: 28px 26px;
+      border-right: 1px solid var(--border-strong);
+      border-bottom: 1px solid var(--border-strong);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .pillar-num {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--accent);
+      letter-spacing: 0.08em;
+    }
+
+    .pillar h3 {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+    }
+
+    .pillar p {
+      margin: 0;
+      font-size: 13.5px;
+      color: var(--ink-secondary);
+      line-height: 1.7;
+    }
+
+    .pillar code {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--ink);
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      padding: 1px 5px;
+    }
+
+    /* Architecture Blueprint */
+    .arch-box {
+      background: var(--recessed);
+      border: 1px solid var(--border-strong);
+      padding: 28px;
+      overflow-x: auto;
+    }
+
+    .arch-flow {
+      display: grid;
+      grid-template-columns: 1fr 24px 1fr 24px 1fr 24px 1fr;
+      align-items: stretch;
+      min-width: 760px;
+    }
+
+    .arch-node {
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .arch-node.accent {
+      border-color: var(--accent-border);
+      background: color-mix(in srgb, var(--accent) 5%, var(--surface));
+    }
+
+    .arch-tag {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+      color: var(--accent);
+    }
+
+    .arch-title {
+      font-size: 14px;
+      font-weight: 700;
+    }
+
+    .arch-detail {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--ink-secondary);
+      line-height: 1.55;
+    }
+
+    .arch-arrow {
+      display: grid;
+      place-items: center;
+      font-family: var(--font-mono);
+      font-size: 14px;
+      color: var(--accent);
+    }
+
+    .arch-foot {
+      margin-top: 16px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--ink-muted);
+    }
+
+    /* Download & Quickstart */
+    .download-grid {
+      display: grid;
+      grid-template-columns: 1.05fr 0.95fr;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+    }
+
+    .dl-panel {
+      padding: 28px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      min-width: 0;
+    }
+
+    .dl-panel + .dl-panel {
+      border-left: 1px solid var(--border-strong);
+      background: var(--recessed);
+    }
+
+    .dl-panel h3 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 700;
+    }
+
+    .dl-panel p {
+      margin: 0;
+      font-size: 13px;
+      color: var(--ink-secondary);
+    }
+
+    .dl-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .dl-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 14px;
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      transition: border-color 0.14s ease, background 0.14s ease;
+    }
+
+    .dl-row:hover {
+      border-color: var(--accent-border);
+      background: var(--surface-hover);
+    }
+
+    .dl-file {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--ink);
+      overflow-wrap: anywhere;
+    }
+
+    .dl-sub {
+      font-size: 11.5px;
+      color: var(--ink-muted);
+      margin-top: 2px;
+    }
+
+    .dl-tag {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--accent);
+      flex-shrink: 0;
+    }
+
+    .code-box {
+      position: relative;
+      background: var(--canvas);
+      border: 1px solid var(--border-strong);
+      padding: 16px;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.75;
+      color: var(--ink-secondary);
+      overflow-x: auto;
+    }
+
+    .code-box .prompt {
+      color: var(--accent);
+      user-select: none;
+    }
+
+    .code-box .cmd {
+      color: var(--ink);
+    }
+
+    .code-box .comment {
+      color: var(--ink-muted);
+    }
+
+    .copy-btn {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      height: 26px;
+      padding: 0 9px;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-secondary);
+    }
+
+    .copy-btn:hover {
+      color: var(--ink);
+      border-color: var(--accent-border);
+    }
+
+    /* Footer */
+    footer {
+      padding: 32px 0 44px;
+      background: var(--recessed);
+    }
+
+    .footer-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px;
+      flex-wrap: wrap;
+      font-size: 12.5px;
+      color: var(--ink-muted);
+    }
+
+    .footer-links {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+    }
+
+    .footer-links a:hover {
+      color: var(--ink);
+    }
+
+    /* Responsive */
+    @media (max-width: 980px) {
+      .agents-grid {
+        grid-template-columns: repeat(2, 1fr);
+      }
+      .spec-strip {
+        grid-template-columns: repeat(2, 1fr);
+      }
+      .spec-cell:nth-child(2) {
+        border-right: none;
+      }
+      .spec-cell:nth-child(1),
+      .spec-cell:nth-child(2) {
+        border-bottom: 1px solid var(--border);
+      }
+      .download-grid {
+        grid-template-columns: 1fr;
+      }
+      .dl-panel + .dl-panel {
+        border-left: none;
+        border-top: 1px solid var(--border-strong);
+      }
+    }
+
+    @media (max-width: 720px) {
+      .container {
+        padding: 0 16px;
+      }
+      .nav,
+      .brand-ver,
+      #nav-dl {
+        display: none;
+      }
+      .pillars-grid,
+      .agents-grid {
+        grid-template-columns: 1fr;
+      }
+      .hero {
+        padding: 36px 0 44px;
+      }
+      .hero h1 {
+        font-size: 32px;
+      }
+      .hero-sub {
+        font-size: 14px;
+      }
+      .spec-cell {
+        padding: 12px 12px;
+      }
+      .spec-val {
+        font-size: 14.5px;
+      }
+      section.block {
+        padding: 44px 0;
+      }
+      .showcase-bar {
+        padding: 0 8px;
+      }
+      .showcase-tabs {
+        width: 100%;
+        overflow-x: auto;
+      }
+      .tab-btn {
+        padding: 0 10px;
+        font-size: 12px;
+        white-space: nowrap;
+      }
+      .showcase-caption {
+        display: none;
+      }
+      .arch-box {
+        padding: 16px;
+      }
+      .arch-flow {
+        grid-template-columns: 1fr;
+        min-width: 0;
+        gap: 6px;
+      }
+      .arch-arrow {
+        transform: rotate(90deg);
+        height: 18px;
+      }
+      .dl-panel {
+        padding: 20px 16px;
+      }
+      .cta-meta {
+        margin-left: 0;
+        width: 100%;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="#top" aria-label="Niubia">
+        <span class="brand-box" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 64 64" fill="none">
+            <polygon points="10,27 21,38 21,54 10,54" fill="var(--ink)" />
+            <polygon points="43,10 54,10 54,37 43,26" fill="var(--ink)" />
+            <polygon points="10,10 21,10 54,43 54,54 43,54 10,21" fill="var(--accent)" />
+          </svg>
+        </span>
+        <span class="brand-name">Niubia</span>
+        <span class="brand-ver" id="nav-version">v0.1.0</span>
+      </a>
+
+      <nav class="nav" aria-label="Primary">
+        <a href="#agents" data-i18n="nav_agents">代理矩阵</a>
+        <a href="#features" data-i18n="nav_features">核心能力</a>
+        <a href="#architecture" data-i18n="nav_arch">架构边界</a>
+        <a href="#download" data-i18n="nav_download">下载构建</a>
+      </nav>
+
+      <div class="nav-actions">
+        <div class="lang-switch" role="group" aria-label="Language Switch">
+          <button class="lang-opt active" type="button" data-lang="zh" aria-pressed="true">CN</button>
+          <button class="lang-opt" type="button" data-lang="en" aria-pressed="false">EN</button>
+        </div>
+        <button class="icon-btn" id="theme-toggle" type="button" title="Toggle Theme" aria-label="Toggle Theme">☀</button>
+        <a class="icon-btn" href="https://github.com/leiseek/niubia" target="_blank" rel="noopener">GitHub</a>
+        <a class="btn btn-primary btn-sm" id="nav-dl" href="https://github.com/leiseek/niubia/releases/download/v0.1.0/niubia-v0.1.0-x86_64-pc-windows-msvc.zip" data-i18n="nav_cta">下载</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="container">
+        <div class="hero-head">
+          <div class="eyebrow">
+            <span class="eyebrow-sq"></span>
+            <span data-i18n="hero_eyebrow">PURE RUST · GPUI NATIVE · ZERO TELEMETRY</span>
+          </div>
+          <h1 data-i18n-html="hero_title">本地编码代理的<br /><span class="hl">原生控制面。</span></h1>
+          <p class="hero-sub" data-i18n="hero_sub">
+            用单个 Rust + GPUI 桌面进程替代 Electron 与常驻 Node。在一个安静、零遥测的本地工作台里，统一调度 Codex、Grok、Kiro、Antigravity 与 ZCode，隔离 Git Worktree、自动写入隐藏检查点并内置 Diff 审阅与提交。
+          </p>
+          <div class="hero-cta">
+            <a class="btn btn-primary" id="hero-dl-zip" href="https://github.com/leiseek/niubia/releases/download/v0.1.0/niubia-v0.1.0-x86_64-pc-windows-msvc.zip">
+              <span data-i18n="hero_dl">下载 Windows 绿色版</span>
+              <span id="hero-ver" style="font-family:var(--font-mono);font-size:12px;opacity:.85">v0.1.0</span>
+            </a>
+            <a class="btn btn-secondary" href="https://github.com/leiseek/niubia" target="_blank" rel="noopener" data-i18n="hero_github">查看 GitHub 源码</a>
+            <span class="cta-meta" data-i18n="hero_meta">Windows x86_64 · MIT 开源 · 无需登录云端</span>
+          </div>
+        </div>
+
+        <div class="spec-strip">
+          <div class="spec-cell">
+            <div class="spec-val"><span>0</span> Electron / V8</div>
+            <div class="spec-lbl" data-i18n="spec_1">纯 Rust + GPUI 原生渲染</div>
+          </div>
+          <div class="spec-cell">
+            <div class="spec-val"><span>5</span> Local CLIs</div>
+            <div class="spec-lbl" data-i18n="spec_2">Codex · Grok · Kiro · AGY · ZCode</div>
+          </div>
+          <div class="spec-cell">
+            <div class="spec-val"><span>29.8</span> MB</div>
+            <div class="spec-lbl" data-i18n="spec_3">单文件 Release 可执行产物</div>
+          </div>
+          <div class="spec-cell">
+            <div class="spec-val"><span>0</span> Telemetry</div>
+            <div class="spec-lbl" data-i18n="spec_4">本地 SQLite · 无云端中继</div>
+          </div>
+        </div>
+
+        <div class="showcase-wrap">
+          <div class="showcase-bar">
+            <div class="showcase-tabs" role="tablist">
+              <button class="tab-btn active" type="button" role="tab" data-view="chat-diff" data-i18n="tab_chat">会话与 Diff 审阅</button>
+              <button class="tab-btn" type="button" role="tab" data-view="welcome" data-i18n="tab_welcome">极简启动台</button>
+              <button class="tab-btn" type="button" role="tab" data-view="provider-menu" data-i18n="tab_agents">多代理快速切换</button>
+            </div>
+            <div class="showcase-caption">
+              <span class="live-dot"></span>
+              <span id="showcase-meta" data-i18n="showcase_meta">实机渲染截图 · 切换顶部日/夜图标同步预览双主题</span>
+            </div>
+          </div>
+          <div class="showcase-stage">
+            <img id="showcase-img" src="./images/chat-diff-dark.png" alt="Niubia Desktop Workbench Screenshot" width="1280" height="820" />
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="block" id="agents">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker" data-i18n="agents_kicker">01 / LOCAL AGENT MATRIX</div>
+            <h2 class="section-title" data-i18n="agents_title">直接驱动你本机的 5 个编码代理</h2>
+          </div>
+          <p class="section-desc" data-i18n="agents_desc">
+            不劫持密钥，不内置登录 WebView，不伪造权限模式。你只需在 PATH 中安装并登录各厂商官方 CLI，Niubia 按真实协议边界调度。
+          </p>
+        </div>
+
+        <div class="agents-grid">
+          <article class="agent-card">
+            <div class="agent-top">
+              <div class="agent-name-wrap">
+                <span class="agent-dot" style="background:var(--codex)"></span>
+                <span class="agent-name">Codex</span>
+              </div>
+              <span class="agent-badge">CX</span>
+            </div>
+            <div class="agent-rows">
+              <div class="agent-kv"><span class="agent-k" data-i18n="k_cmd">命令</span><span class="agent-v">codex</span></div>
+              <div class="agent-kv"><span class="agent-k" data-i18n="k_proto">协议</span><span class="agent-v">app-server</span></div>
+              <div class="agent-kv"><span class="agent-k" data-i18n="k_full">全权限</span><span class="agent-v">danger-full-access</span></div>
+              <div class="agent-kv"><span class="agent-k" data-i18n="k_rb">检查点回滚</span><span class="agent-v ok">thread/revert</span></div>
+            </div>
+          </article>
+
+          <article class="agent-card">
+            <div class="agent-top">
+              <div class="agent-name-wrap">
+                <span class="agent-dot" style="background:var(--grok)"></span>
+                <span class="agent-name">Grok</span>
+              </div>
+              <span class="agent-badge">GK</span>
+            </div>
+            <div class="agent-rows">
+              <div class="agent-kv"><span class="agent-k" data-i18n="k_cmd">命令</span><span class="agent-v">grok</span></div>
+              <div class="agent-kv"><span class="agent-k" data-i18n="k_proto">协议</span><span class="agent-v">ACP</span></div>
+              <div class="agent-kv"><span class="agent-k" data-i18n="k_full">全权限</span><span class="agent-v">--always-approve</span></div>
+              <div class="agent-kv"><span class="agent-k" data-i18n="k_rb">检查点回滚</span><span class="agent-v ok" data-i18n="v_swap">替换会话</span></div>
+            </div>
+          </article>
+
+          <article class="agent-card">
+            <div class="agent-top">
+              <div class="agent-name-wrap">
+                <span class="agent-dot" style="background:var(--kiro)"></span>
+                <span class="agent-name">Kiro</span>
+              </div>
+              <span class="agent-badge">KR</span>
+            </div>
+            <div class="agent-rows">
+              <div class="agent-kv"><span class="agent-k" data-i18n="k_cmd">命令</span><span class="agent-v">kiro-cli</span></div>
+              <div class="agent-kv"><span class="agent-k" data-i18n="k_proto">协议</span><span class="agent-v">ACP</span></div>
+              <div class="agent-kv"><span class="agent-k" data-i18n="k_full">全权限</span><span class="agent-v">Autopilot</span></div>
+              <div class="agent-kv"><span class="agent-k" data-i18n="k_rb">检查点回滚</span><span class="agent-v ok" data-i18n="v_swap">替换会话</span></div>
+            </div>
+          </article>
+
+          <article class="agent-card">
+            <div class="agent-top">
+              <div class="agent-name-wrap">
+                <span class="agent-dot" style="background:var(--agy)"></span>
+                <span class="agent-name">Antigravity</span>
+              </div>
+              <span class="agent-badge">AG</span>
+            </div>
+            <div class="agent-rows">
+              <div class="agent-kv"><span class="agent-k" data-i18n="k_cmd">命令</span><span class="agent-v">agy</span></div>
+              <div class="agent-kv"><span class="agent-k" data-i18n="k_proto">协议</span><span class="agent-v">ACP</span></div>
+              <div class="agent-kv"><span class="agent-k" data-i18n="k_full">全权限</span><span class="agent-v">skip-permissions</span></div>
+              <div class="agent-kv"><span class="agent-k" data-i18n="k_rb">检查点回滚</span><span class="agent-v ok" data-i18n="v_swap">替换会话</span></div>
+            </div>
+          </article>
+
+          <article class="agent-card">
+            <div class="agent-top">
+              <div class="agent-name-wrap">
+                <span class="agent-dot" style="background:var(--zcode)"></span>
+                <span class="agent-name">ZCode</span>
+              </div>
+              <span class="agent-badge">ZC</span>
+            </div>
+            <div class="agent-rows">
+              <div class="agent-kv"><span class="agent-k" data-i18n="k_cmd">命令</span><span class="agent-v">zcode</span></div>
+              <div class="agent-kv"><span class="agent-k" data-i18n="k_proto">协议</span><span class="agent-v">NDJSON</span></div>
+              <div class="agent-kv"><span class="agent-k" data-i18n="k_full">全权限</span><span class="agent-v">yolo</span></div>
+              <div class="agent-kv"><span class="agent-k" data-i18n="k_rb">检查点回滚</span><span class="agent-v warn" data-i18n="v_refuse">显式拒绝</span></div>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="block" id="features">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker" data-i18n="feat_kicker">02 / ENGINEERING GUARANTEES</div>
+            <h2 class="section-title" data-i18n="feat_title">只留硬约束，去掉一切多余进程</h2>
+          </div>
+          <p class="section-desc" data-i18n="feat_desc">
+            围绕单机编码的真实约束重新设计：隔离代码树、原子回执、可靠回滚与低开销原生界面。
+          </p>
+        </div>
+
+        <div class="pillars-grid">
+          <div class="pillar">
+            <span class="pillar-num">01 / ISOLATION</span>
+            <h3 data-i18n="p1_title">每会话独立 Git Worktree 与隐藏检查点</h3>
+            <p data-i18n-html="p1_desc">
+              每个会话独占 <code>niubia/&lt;id&gt;</code> 分支与独立工作树，互不踩踏主工作区。回合完成后自动写入 <code>refs/niubia/*</code> 隐藏检查点；回滚前先校验协议层撤回结果，失败时工作树哈希严格不变。
+            </p>
+          </div>
+          <div class="pillar">
+            <span class="pillar-num">02 / HANDOFF</span>
+            <h3 data-i18n="p2_title">会话 ID 稳定，随时切换模型与跨代理交接</h3>
+            <p data-i18n-html="p2_desc">
+              线程身份属于本地 SQLite 数据库而非某家厂商会话。同一线程里可直接切换模型，或由 Codex、Grok、Kiro、Antigravity、ZCode 之一按有界上下文预算无缝接手继续工作。
+            </p>
+          </div>
+          <div class="pillar">
+            <span class="pillar-num">03 / DIFF &amp; COMMIT</span>
+            <h3 data-i18n="p3_title">内置单栏 / 分栏 Diff 与多行提交工作流</h3>
+            <p data-i18n-html="p3_desc">
+              在工作台右侧直接按文件标签与路径面包屑审阅变更，支持单栏与分栏对比、自动增高多行 Commit 说明输入框，以及一键本地 <code>git commit</code> 与 <code>git push</code>。
+            </p>
+          </div>
+          <div class="pillar">
+            <span class="pillar-num">04 / PRIVACY</span>
+            <h3 data-i18n="p4_title">纯本地运行，零遥测、零云端中继</h3>
+            <p data-i18n-html="p4_desc">
+              无 PostHog、无 OpenTelemetry 上报、无账号体系、无托管隧道。状态与日志仅保存在本机 <code>%LOCALAPPDATA%\niubia</code>（可通过 <code>NIUBIA_HOME</code> 重定向）。
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="block" id="architecture">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker" data-i18n="arch_kicker">03 / SYSTEM BOUNDARY</div>
+            <h2 class="section-title" data-i18n="arch_title">单进程内清晰的编排与副作用边界</h2>
+          </div>
+          <p class="section-desc" data-i18n="arch_desc">
+            <code>niubia-core</code> 完全不依赖 GPUI：命令串行决策不做 I/O，单事务提交事件、投影与 Outbox，副作用在提交后异步执行并回送结果。
+          </p>
+        </div>
+
+        <div class="arch-box">
+          <div class="arch-flow">
+            <div class="arch-node">
+              <span class="arch-tag">MAIN THREAD</span>
+              <span class="arch-title">niubia-desktop</span>
+              <span class="arch-detail">GPUI Kit 0.11<br />Dark / Light · 中/英<br />Chat · Diff · Commit</span>
+            </div>
+            <div class="arch-arrow">→</div>
+            <div class="arch-node accent">
+              <span class="arch-tag">PURE DECIDER</span>
+              <span class="arch-title">niubia-core</span>
+              <span class="arch-detail">Serial Orchestrator<br />Zero I/O Decisions<br />Idempotent Receipts</span>
+            </div>
+            <div class="arch-arrow">→</div>
+            <div class="arch-node">
+              <span class="arch-tag">SINGLE TX</span>
+              <span class="arch-title">SQLite Store</span>
+              <span class="arch-detail">events · threads<br />messages · approvals<br />checkpoints · outbox</span>
+            </div>
+            <div class="arch-arrow">→</div>
+            <div class="arch-node">
+              <span class="arch-tag">OUTBOX WORKER</span>
+              <span class="arch-title">Local Runtime</span>
+              <span class="arch-detail">Git Worktree &amp; Refs<br />Codex / Grok / Kiro<br />Antigravity / ZCode</span>
+            </div>
+          </div>
+          <div class="arch-foot">
+            <span>WORKSPACE: crates/niubia-core + crates/niubia-desktop</span>
+            <span>STATE: %LOCALAPPDATA%\niubia\state.sqlite</span>
+            <span>TESTS: 3 unit + 18 end-to-end integration tests</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="block" id="download">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <div class="section-kicker" data-i18n="dl_kicker">04 / DOWNLOAD &amp; BUILD</div>
+            <h2 class="section-title" data-i18n="dl_title">立即使用 Niubia</h2>
+          </div>
+          <p class="section-desc" data-i18n="dl_desc">
+            直接下载 Windows x86_64 预编译包，或从 MIT 开源仓库本地编译。
+          </p>
+        </div>
+
+        <div class="download-grid">
+          <div class="dl-panel">
+            <h3 data-i18n="dl_win_title">Windows 预编译产物（x86_64）</h3>
+            <p data-i18n="dl_win_desc">开箱即用，无需安装 Node 或运行环境。下载后双击即可运行。</p>
+            <div class="dl-list">
+              <a class="dl-row" id="dl-zip" href="https://github.com/leiseek/niubia/releases/download/v0.1.0/niubia-v0.1.0-x86_64-pc-windows-msvc.zip">
+                <div>
+                  <div class="dl-file" id="dl-zip-name">niubia-v0.1.0-x86_64-pc-windows-msvc.zip</div>
+                  <div class="dl-sub" data-i18n="dl_zip_sub">推荐 · 含 niubia.exe、README.md、LICENSE（10.96 MB）</div>
+                </div>
+                <span class="dl-tag">ZIP ↓</span>
+              </a>
+              <a class="dl-row" id="dl-exe" href="https://github.com/leiseek/niubia/releases/download/v0.1.0/niubia-v0.1.0-x86_64-pc-windows-msvc.exe">
+                <div>
+                  <div class="dl-file" id="dl-exe-name">niubia-v0.1.0-x86_64-pc-windows-msvc.exe</div>
+                  <div class="dl-sub" data-i18n="dl_exe_sub">单文件绿色便携可执行程序（29.84 MB）</div>
+                </div>
+                <span class="dl-tag">EXE ↓</span>
+              </a>
+              <a class="dl-row" id="dl-sums" href="https://github.com/leiseek/niubia/releases/download/v0.1.0/SHA256SUMS.txt">
+                <div>
+                  <div class="dl-file">SHA256SUMS.txt</div>
+                  <div class="dl-sub" data-i18n="dl_sums_sub">构建产物 SHA-256 校验值</div>
+                </div>
+                <span class="dl-tag">SHA256 ↗</span>
+              </a>
+            </div>
+            <div>
+              <a class="btn btn-secondary btn-sm" href="https://github.com/leiseek/niubia/releases" target="_blank" rel="noopener" data-i18n="dl_all">查看全部 Releases →</a>
+            </div>
+          </div>
+
+          <div class="dl-panel">
+            <h3 data-i18n="build_title">从源码构建</h3>
+            <p data-i18n="build_desc">需要 Rust 工具链（Edition 2021，推荐 1.85+）。克隆后一条命令运行或打包。</p>
+            <div class="code-box" id="build-code">
+              <button class="copy-btn" type="button" id="copy-build" data-i18n="copy_btn">复制</button>
+              <div><span class="prompt">$ </span><span class="cmd">git clone https://github.com/leiseek/niubia.git</span></div>
+              <div><span class="prompt">$ </span><span class="cmd">cd niubia</span></div>
+              <div><span class="comment" data-i18n="cmd_run"># 运行桌面端开发版</span></div>
+              <div><span class="prompt">$ </span><span class="cmd">cargo run -p niubia-desktop</span></div>
+              <div><span class="comment" data-i18n="cmd_test"># 运行全部单元测试与集成测试</span></div>
+              <div><span class="prompt">$ </span><span class="cmd">cargo test --workspace</span></div>
+              <div><span class="comment" data-i18n="cmd_rel"># 构建优化后的 Release 单文件</span></div>
+              <div><span class="prompt">$ </span><span class="cmd">cargo build --release -p niubia-desktop --bin niubia</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <div class="brand">
+        <span class="brand-box" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 64 64" fill="none">
+            <polygon points="10,27 21,38 21,54 10,54" fill="var(--ink)" />
+            <polygon points="43,10 54,10 54,37 43,26" fill="var(--ink)" />
+            <polygon points="10,10 21,10 54,43 54,54 43,54 10,21" fill="var(--accent)" />
+          </svg>
+        </span>
+        <span><strong style="color:var(--ink)">Niubia</strong> · niubia.bond · MIT License</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/leiseek/niubia" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/leiseek/niubia/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/leiseek/niubia/blob/main/DESIGN.md" target="_blank" rel="noopener">DESIGN.md</a>
+        <a href="https://github.com/leiseek/niubia/blob/main/LICENSE" target="_blank" rel="noopener">MIT</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      const I18N = {
+        zh: {
+          nav_agents: "代理矩阵",
+          nav_features: "核心能力",
+          nav_arch: "架构边界",
+          nav_download: "下载构建",
+          nav_cta: "下载",
+          hero_eyebrow: "PURE RUST · GPUI NATIVE · ZERO TELEMETRY",
+          hero_title: '本地编码代理的<br /><span class="hl">原生控制面。</span>',
+          hero_sub: "用单个 Rust + GPUI 桌面进程替代 Electron 与常驻 Node。在一个安静、零遥测的本地工作台里，统一调度 Codex、Grok、Kiro、Antigravity 与 ZCode，隔离 Git Worktree、自动写入隐藏检查点并内置 Diff 审阅与提交。",
+          hero_dl: "下载 Windows 绿色版",
+          hero_github: "查看 GitHub 源码",
+          hero_meta: "Windows x86_64 · MIT 开源 · 无需登录云端",
+          spec_1: "纯 Rust + GPUI 原生渲染",
+          spec_2: "Codex · Grok · Kiro · AGY · ZCode",
+          spec_3: "单文件 Release 可执行产物",
+          spec_4: "本地 SQLite · 无云端中继",
+          tab_chat: "会话与 Diff 审阅",
+          tab_welcome: "极简启动台",
+          tab_agents: "多代理快速切换",
+          showcase_meta: "实机渲染截图 · 切换顶部日/夜图标同步预览双主题",
+          agents_kicker: "01 / LOCAL AGENT MATRIX",
+          agents_title: "直接驱动你本机的 5 个编码代理",
+          agents_desc: "不劫持密钥，不内置登录 WebView，不伪造权限模式。你只需在 PATH 中安装并登录各厂商官方 CLI，Niubia 按真实协议边界调度。",
+          k_cmd: "命令",
+          k_proto: "协议",
+          k_full: "全权限",
+          k_rb: "检查点回滚",
+          v_swap: "替换会话",
+          v_refuse: "显式拒绝",
+          feat_kicker: "02 / ENGINEERING GUARANTEES",
+          feat_title: "只留硬约束，去掉一切多余进程",
+          feat_desc: "围绕单机编码的真实约束重新设计：隔离代码树、原子回执、可靠回滚与低开销原生界面。",
+          p1_title: "每会话独立 Git Worktree 与隐藏检查点",
+          p1_desc: "每个会话独占 <code>niubia/&lt;id&gt;</code> 分支与独立工作树，互不踩踏主工作区。回合完成后自动写入 <code>refs/niubia/*</code> 隐藏检查点；回滚前先校验协议层撤回结果，失败时工作树哈希严格不变。",
+          p2_title: "会话 ID 稳定，随时切换模型与跨代理交接",
+          p2_desc: "线程身份属于本地 SQLite 数据库而非某家厂商会话。同一线程里可直接切换模型，或由 Codex、Grok、Kiro、Antigravity、ZCode 之一按有界上下文预算无缝接手继续工作。",
+          p3_title: "内置单栏 / 分栏 Diff 与多行提交工作流",
+          p3_desc: "在工作台右侧直接按文件标签与路径面包屑审阅变更，支持单栏与分栏对比、自动增高多行 Commit 说明输入框，以及一键本地 <code>git commit</code> 与 <code>git push</code>。",
+          p4_title: "纯本地运行，零遥测、零云端中继",
+          p4_desc: "无 PostHog、无 OpenTelemetry 上报、无账号体系、无托管隧道。状态与日志仅保存在本机 <code>%LOCALAPPDATA%\\niubia</code>（可通过 <code>NIUBIA_HOME</code> 重定向）。",
+          arch_kicker: "03 / SYSTEM BOUNDARY",
+          arch_title: "单进程内清晰的编排与副作用边界",
+          arch_desc: "niubia-core 完全不依赖 GPUI：命令串行决策不做 I/O，单事务提交事件、投影与 Outbox，副作用在提交后异步执行并回送结果。",
+          dl_kicker: "04 / DOWNLOAD & BUILD",
+          dl_title: "立即使用 Niubia",
+          dl_desc: "直接下载 Windows x86_64 预编译包，或从 MIT 开源仓库本地编译。",
+          dl_win_title: "Windows 预编译产物（x86_64）",
+          dl_win_desc: "开箱即用，无需安装 Node 或运行环境。下载后双击即可运行。",
+          dl_zip_sub: "推荐 · 含 niubia.exe、README.md、LICENSE（10.96 MB）",
+          dl_exe_sub: "单文件绿色便携可执行程序（29.84 MB）",
+          dl_sums_sub: "构建产物 SHA-256 校验值",
+          dl_all: "查看全部 Releases →",
+          build_title: "从源码构建",
+          build_desc: "需要 Rust 工具链（Edition 2021，推荐 1.85+）。克隆后一条命令运行或打包。",
+          cmd_run: "# 运行桌面端开发版",
+          cmd_test: "# 运行全部单元测试与集成测试",
+          cmd_rel: "# 构建优化后的 Release 单文件",
+          doc_title: "Niubia — 本地编码代理原生工作台",
+          copy_btn: "复制",
+          copied_btn: "已复制"
+        },
+        en: {
+          nav_agents: "Agents",
+          nav_features: "Features",
+          nav_arch: "Architecture",
+          nav_download: "Download",
+          nav_cta: "Download",
+          hero_eyebrow: "PURE RUST · GPUI NATIVE · ZERO TELEMETRY",
+          hero_title: 'The native workbench<br /><span class="hl">for local coding agents.</span>',
+          hero_sub: "Replace Electron and always-on Node with a single Rust + GPUI desktop process. Orchestrate Codex, Grok, Kiro, Antigravity, and ZCode in isolated Git worktrees with hidden checkpoints and built-in Diff & Commit.",
+          hero_dl: "Download for Windows",
+          hero_github: "View on GitHub",
+          hero_meta: "Windows x86_64 · MIT License · No cloud login",
+          spec_1: "Native Rust + GPUI rendering",
+          spec_2: "Codex · Grok · Kiro · AGY · ZCode",
+          spec_3: "Single stripped release binary",
+          spec_4: "Local SQLite · No relay servers",
+          tab_chat: "Thread & Diff Review",
+          tab_welcome: "Minimal Launchpad",
+          tab_agents: "Instant Agent Switch",
+          showcase_meta: "Real app captures · Toggle theme above to preview dark & light",
+          agents_kicker: "01 / LOCAL AGENT MATRIX",
+          agents_title: "Drive 5 local coding CLIs directly",
+          agents_desc: "No credential proxying, no embedded login webviews, no fake permission modes. Install and authenticate each vendor CLI on PATH and Niubia speaks its native protocol.",
+          k_cmd: "Binary",
+          k_proto: "Protocol",
+          k_full: "Full Access",
+          k_rb: "Rollback",
+          v_swap: "Session swap",
+          v_refuse: "Explicit refusal",
+          feat_kicker: "02 / ENGINEERING GUARANTEES",
+          feat_title: "Keep the hard invariants. Drop every extra runtime.",
+          feat_desc: "Built around real single-machine constraints: isolated code trees, atomic receipts, verified rollbacks, and low-overhead native UI.",
+          p1_title: "Per-thread Git worktrees & hidden checkpoints",
+          p1_desc: "Each thread runs on its own <code>niubia/&lt;id&gt;</code> branch and isolated worktree. Completed turns write hidden <code>refs/niubia/*</code> checkpoints; rollback verifies protocol revert first so a failed revert leaves the tree hash untouched.",
+          p2_title: "Stable thread IDs with cross-agent handoff",
+          p2_desc: "Thread identity lives in your local SQLite store, not inside a single vendor session. Switch models mid-thread or hand off seamlessly across Codex, Grok, Kiro, Antigravity, and ZCode within a bounded context budget.",
+          p3_title: "Built-in unified / split Diff & commit dock",
+          p3_desc: "Review changes right beside the conversation with per-file tabs, path breadcrumbs, unified or split diff views, auto-growing multiline commit messages, and local <code>git commit</code> / <code>git push</code>.",
+          p4_title: "100% local, zero telemetry, zero relay",
+          p4_desc: "No PostHog, no OpenTelemetry exports, no accounts, and no hosted tunnels. State stays strictly in <code>%LOCALAPPDATA%\\niubia</code> (overridable via <code>NIUBIA_HOME</code>).",
+          arch_kicker: "03 / SYSTEM BOUNDARY",
+          arch_title: "Clean orchestration & side-effect boundary inside one binary",
+          arch_desc: "niubia-core has zero GPUI dependencies: a serial decider performs no I/O, commits events, projections, and outbox rows in one SQLite transaction, and executes side effects afterward.",
+          dl_kicker: "04 / DOWNLOAD & BUILD",
+          dl_title: "Get started with Niubia",
+          dl_desc: "Download the prebuilt Windows x86_64 release or build from source under MIT.",
+          dl_win_title: "Windows Prebuilt Artifacts (x86_64)",
+          dl_win_desc: "Portable and self-contained — no Node or runtime installation required.",
+          dl_zip_sub: "Recommended · Includes niubia.exe, README.md, LICENSE (10.96 MB)",
+          dl_exe_sub: "Single portable executable binary (29.84 MB)",
+          dl_sums_sub: "SHA-256 verification checksums",
+          dl_all: "All Releases →",
+          build_title: "Build from Source",
+          build_desc: "Requires the Rust toolchain (Edition 2021, 1.85+ recommended).",
+          cmd_run: "# Run desktop app",
+          cmd_test: "# Run unit & integration tests",
+          cmd_rel: "# Build stripped release binary",
+          doc_title: "Niubia — Local Agent Workbench",
+          copy_btn: "Copy",
+          copied_btn: "Copied"
+        }
+      };
+
+      const html = document.documentElement;
+      const img = document.getElementById("showcase-img");
+      const langBtns = Array.from(document.querySelectorAll(".lang-opt"));
+      const themeBtn = document.getElementById("theme-toggle");
+      const copyBtn = document.getElementById("copy-build");
+      const tabs = Array.from(document.querySelectorAll(".tab-btn"));
+
+      function detectInitialLang() {
+        const q = new URLSearchParams(window.location.search).get("lang");
+        if (q === "en") return "en";
+        if (q === "zh" || q === "cn") return "zh";
+        const saved = localStorage.getItem("niubia-lang");
+        if (saved === "en" || saved === "zh") return saved;
+        return (navigator.language || "").toLowerCase().startsWith("zh") ? "zh" : "en";
+      }
+
+      let state = {
+        theme: localStorage.getItem("niubia-theme") || "dark",
+        lang: detectInitialLang(),
+        view: "chat-diff"
+      };
+
+      function updateImage() {
+        img.src = "./images/" + state.view + "-" + state.theme + ".png";
+      }
+
+      function applyTheme(next) {
+        state.theme = next === "light" ? "light" : "dark";
+        html.setAttribute("data-theme", state.theme);
+        themeBtn.textContent = state.theme === "dark" ? "☀" : "☾";
+        localStorage.setItem("niubia-theme", state.theme);
+        updateImage();
+      }
+
+      function applyLang(next) {
+        state.lang = next === "en" ? "en" : "zh";
+        html.lang = state.lang === "zh" ? "zh-CN" : "en";
+        langBtns.forEach((b) => {
+          const on = b.getAttribute("data-lang") === state.lang;
+          b.classList.toggle("active", on);
+          b.setAttribute("aria-pressed", String(on));
+        });
+        localStorage.setItem("niubia-lang", state.lang);
+        const dict = I18N[state.lang];
+        if (dict.doc_title) document.title = dict.doc_title;
+        document.querySelectorAll("[data-i18n]").forEach((el) => {
+          const k = el.getAttribute("data-i18n");
+          if (dict[k]) el.textContent = dict[k];
+        });
+        document.querySelectorAll("[data-i18n-html]").forEach((el) => {
+          const k = el.getAttribute("data-i18n-html");
+          if (dict[k]) el.innerHTML = dict[k];
+        });
+      }
+
+      tabs.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          tabs.forEach((t) => t.classList.remove("active"));
+          btn.classList.add("active");
+          state.view = btn.getAttribute("data-view");
+          updateImage();
+        });
+      });
+
+      themeBtn.addEventListener("click", () => applyTheme(state.theme === "dark" ? "light" : "dark"));
+      langBtns.forEach((b) => {
+        b.addEventListener("click", () => applyLang(b.getAttribute("data-lang")));
+      });
+
+      copyBtn.addEventListener("click", () => {
+        const snippet = [
+          "git clone https://github.com/leiseek/niubia.git",
+          "cd niubia",
+          "cargo run -p niubia-desktop",
+          "cargo test --workspace",
+          "cargo build --release -p niubia-desktop --bin niubia"
+        ].join("\n");
+        navigator.clipboard?.writeText(snippet).then(() => {
+          copyBtn.textContent = I18N[state.lang].copied_btn;
+          setTimeout(() => {
+            copyBtn.textContent = I18N[state.lang].copy_btn;
+          }, 1600);
+        });
+      });
+
+      applyTheme(state.theme);
+      applyLang(state.lang);
+
+      // Hydrate latest GitHub Release tag & links non-blockingly
+      fetch("https://api.github.com/repos/leiseek/niubia/releases/latest")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((rel) => {
+          if (!rel || !rel.tag_name || !Array.isArray(rel.assets)) return;
+          const tag = rel.tag_name;
+          document.getElementById("nav-version").textContent = tag;
+          document.getElementById("hero-ver").textContent = tag;
+          const zip = rel.assets.find((a) => a.name.endsWith(".zip"));
+          const exe = rel.assets.find((a) => a.name.endsWith(".exe"));
+          const sums = rel.assets.find((a) => a.name === "SHA256SUMS.txt");
+          if (zip) {
+            document.getElementById("nav-dl").href = zip.browser_download_url;
+            document.getElementById("hero-dl-zip").href = zip.browser_download_url;
+            document.getElementById("dl-zip").href = zip.browser_download_url;
+            document.getElementById("dl-zip-name").textContent = zip.name;
+          }
+          if (exe) {
+            document.getElementById("dl-exe").href = exe.browser_download_url;
+            document.getElementById("dl-exe-name").textContent = exe.name;
+          }
+          if (sums) {
+            document.getElementById("dl-sums").href = sums.browser_download_url;
+          }
+        })
+        .catch(() => {});
+    })();
+  </script>
+</body>
+</html>

@@ -11,7 +11,20 @@
   A native Rust &amp; GPUI desktop workbench for local coding agents — zero Electron, zero Node, zero telemetry.
 </p>
 
+<p align="center">
+  <a href="https://niubia.bond"><strong>官网 / Website (niubia.bond)</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/leiseek/niubia/releases"><strong>下载 Releases</strong></a>
+  &nbsp;·&nbsp;
+  <a href="./DESIGN.md">设计文档</a>
+</p>
+
 ---
+
+## 官网与预览 / Website
+
+- 产品官网：**https://niubia.bond**（支持深/浅色双主题实机界面切换与中英双语说明）
+- 最新版本下载：[GitHub Releases](https://github.com/leiseek/niubia/releases)
 
 ## 核心特性 / Highlights
 
@@ -28,7 +41,7 @@
 
 ## 下载安装 / Download
 
-前往 [Releases](https://github.com/leiseek/niubia/releases) 下载对应平台的预编译产物（Windows x86_64 提供绿色免安装 `.exe` 与 `.zip` 压缩包）。
+前往 [niubia.bond/#download](https://niubia.bond/#download) 或 [GitHub Releases](https://github.com/leiseek/niubia/releases) 下载对应平台的预编译产物（Windows x86_64 提供绿色免安装 `.zip` 压缩包与单文件 `.exe`）。
 
 > 本机只需在 `PATH` 中安装并登录你希望使用的代理 CLI（例如 `codex`、`grok`、`kiro-cli`、`agy`、`zcode`）即可使用。
 
@@ -51,6 +64,7 @@ cargo build --release -p niubia-desktop --bin niubia
 
 - [`crates/niubia-core`](crates/niubia-core)：无 UI 依赖的核心编排引擎、SQLite 事件/投影存储、Git Worktree 与检查点管理、5 个代理驱动及测试桩 `niubia-fake`。
 - [`crates/niubia-desktop`](crates/niubia-desktop)：基于 `gpui-kit` 的桌面客户端、双主题设计系统、中英文 i18n 与自定义几何品牌图标。
+- [`docs`](docs)：产品官网静态站点源码（GitHub Pages 发布至 [niubia.bond](https://niubia.bond)）。
 - [`assets`](assets)：Niubia SVG 图标与深/浅色字标素材。
 - [`DESIGN.md`](DESIGN.md)：架构与编排设计说明。
 
