@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="80" viewBox="0 0 320 80" fill="none">
+  <rect width="320" height="80" fill="#0B0C0F"/>
+  <g transform="translate(16 14) scale(0.8125)">
+    <rect x="0.5" y="0.5" width="63" height="63" fill="#121419" stroke="#FFFFFF" stroke-opacity="0.11"/>
+    <polygon points="10,27 21,38 21,54 10,54" fill="#ECEEF3"/>
+    <polygon points="43,10 54,10 54,37 43,26" fill="#ECEEF3"/>
+    <polygon points="10,10 21,10 54,43 54,54 43,54 10,21" fill="#D9A05B"/>
+  </g>
+  <text x="84" y="45" fill="#ECEEF3" font-family="Noto Sans SC, Segoe UI, sans-serif" font-size="30" font-weight="700" letter-spacing="-0.6">Niubia</text>
+  <text x="85" y="61" fill="#666C7B" font-family="Cascadia Mono, Consolas, monospace" font-size="9.5" letter-spacing="1.6">LOCAL AGENT WORKBENCH</text>
+</svg>

@@ -1,0 +1,14 @@
+[package]
+name = "niubia-desktop"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[[bin]]
+name = "niubia"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit = "0.11.0"
+niubia-core = { path = "../niubia-core" }

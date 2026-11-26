@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["crates/niubia-core", "crates/niubia-desktop"]
+
+[profile.dev.package.gpui-pre]
+opt-level = 3
+
+[profile.dev.package.gpui-component]
+opt-level = 3
+
+[profile.dev.package.gpui-kit]
+opt-level = 3
+
+[profile.dev.package.gpui-base]
+opt-level = 3
+
+[profile.release]
+strip = true
