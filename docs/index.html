@@ -504,11 +504,64 @@
       aspect-ratio: 1280 / 820;
     }
 
-    .showcase-stage img {
+    .showcase-slide {
+      position: absolute;
+      inset: 0;
       width: 100%;
       height: 100%;
       display: block;
       object-fit: cover;
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
+      transition: opacity 0.14s ease;
+    }
+
+    .showcase-slide.active.loaded {
+      opacity: 1;
+      visibility: visible;
+      pointer-events: auto;
+    }
+
+    .showcase-loading {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--ink-secondary);
+      background: var(--recessed);
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
+      transition: opacity 0.12s ease;
+    }
+
+    .showcase-stage.is-loading .showcase-loading {
+      opacity: 1;
+      visibility: visible;
+    }
+
+    .showcase-spinner {
+      width: 14px;
+      height: 14px;
+      border-radius: 999px;
+      border: 2px solid var(--border-strong);
+      border-top-color: var(--accent);
+      display: inline-block;
+    }
+
+    .showcase-stage.is-loading .showcase-spinner {
+      animation: showcase-spin 0.75s linear infinite;
+    }
+
+    @keyframes showcase-spin {
+      to {
+        transform: rotate(360deg);
+      }
     }
 
     /* Section Commons */
@@ -1105,19 +1158,30 @@
         <div class="showcase-wrap">
           <div class="showcase-bar">
             <div class="showcase-tabs" role="tablist">
-              <button class="tab-btn active" type="button" role="tab" data-view="chat-diff" data-i18n="tab_chat">会话与 Diff 审阅</button>
-              <button class="tab-btn" type="button" role="tab" data-view="welcome" data-i18n="tab_welcome">极简启动台</button>
-              <button class="tab-btn" type="button" role="tab" data-view="provider-menu" data-i18n="tab_agents">品牌 Logo 与模型</button>
-              <button class="tab-btn" type="button" role="tab" data-view="usage" data-i18n="tab_usage">用量与配额看板</button>
-              <button class="tab-btn" type="button" role="tab" data-view="settings" data-i18n="tab_settings">本地设置中心</button>
+              <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-view="chat-diff" data-i18n="tab_chat">会话与 Diff 审阅</button>
+              <button class="tab-btn" type="button" role="tab" aria-selected="false" data-view="welcome" data-i18n="tab_welcome">极简启动台</button>
+              <button class="tab-btn" type="button" role="tab" aria-selected="false" data-view="provider-menu" data-i18n="tab_agents">品牌 Logo 与模型</button>
+              <button class="tab-btn" type="button" role="tab" aria-selected="false" data-view="usage" data-i18n="tab_usage">用量与配额看板</button>
+              <button class="tab-btn" type="button" role="tab" aria-selected="false" data-view="settings" data-i18n="tab_settings">本地设置中心</button>
             </div>
             <div class="showcase-caption">
               <span class="live-dot"></span>
-              <span id="showcase-meta" data-i18n="showcase_meta">v0.2.0 实机截图 · 切换顶部日/夜图标同步预览双主题</span>
+              <span id="showcase-meta" data-i18n="showcase_meta">v0.2.0 实机截图 · 同步联动中/英语言与深/浅双主题</span>
             </div>
           </div>
-          <div class="showcase-stage">
-            <img id="showcase-img" src="./images/chat-diff-dark.png" alt="Niubia v0.2.0 Desktop Workbench Screenshot" width="1280" height="820" />
+          <div class="showcase-stage is-loading" id="showcase-stage">
+            <img class="showcase-slide active" data-view="chat-diff" alt="Niubia v0.2.0 Thread and Diff Review" width="1280" height="820" decoding="async" />
+            <img class="showcase-slide" data-view="welcome" alt="Niubia v0.2.0 Minimal Launchpad" width="1280" height="820" decoding="async" />
+            <img class="showcase-slide" data-view="provider-menu" alt="Niubia v0.2.0 Brand Logos and Models" width="1280" height="820" decoding="async" />
+            <img class="showcase-slide" data-view="usage" alt="Niubia v0.2.0 Usage and Quotas" width="1280" height="820" decoding="async" />
+            <img class="showcase-slide" data-view="settings" alt="Niubia v0.2.0 Local Settings" width="1280" height="820" decoding="async" />
+            <div class="showcase-loading" id="showcase-loading" aria-live="polite">
+              <span class="showcase-spinner" aria-hidden="true"></span>
+              <span id="showcase-loading-text">Loading...</span>
+            </div>
+            <noscript>
+              <img class="showcase-slide active loaded" src="./images/chat-diff-dark.png" alt="Niubia v0.2.0 Desktop Workbench Screenshot" width="1280" height="820" />
+            </noscript>
           </div>
         </div>
       </div>
@@ -1578,41 +1642,155 @@
       };
 
       const html = document.documentElement;
-      const img = document.getElementById("showcase-img");
+      const stage = document.getElementById("showcase-stage");
+      const loadingText = document.getElementById("showcase-loading-text");
+      const tabList = document.querySelector(".showcase-tabs");
+      const slides = Array.from(document.querySelectorAll(".showcase-slide"));
+      const slideByView = new Map(slides.map((el) => [el.getAttribute("data-view"), el]));
       const langBtns = Array.from(document.querySelectorAll(".lang-opt"));
       const themeBtn = document.getElementById("theme-toggle");
       const copyBtn = document.getElementById("copy-build");
       const tabs = Array.from(document.querySelectorAll(".tab-btn"));
 
+      function safeGet(key) {
+        try {
+          return localStorage.getItem(key);
+        } catch (_) {
+          return null;
+        }
+      }
+
+      function safeSet(key, val) {
+        try {
+          localStorage.setItem(key, val);
+        } catch (_) {}
+      }
+
       function detectInitialLang() {
         const q = new URLSearchParams(window.location.search).get("lang");
         if (q === "en") return "en";
         if (q === "zh" || q === "cn") return "zh";
-        const saved = localStorage.getItem("niubia-lang");
+        const saved = safeGet("niubia-lang");
         if (saved === "en" || saved === "zh") return saved;
         return (navigator.language || "").toLowerCase().startsWith("zh") ? "zh" : "en";
       }
 
       let state = {
-        theme: localStorage.getItem("niubia-theme") || "dark",
+        theme: safeGet("niubia-theme") === "light" ? "light" : "dark",
         lang: detectInitialLang(),
         view: "chat-diff"
       };
 
-      function updateImage() {
+      function imagePath(view, ext) {
         const langSuffix = state.lang === "en" ? "-en" : "";
-        img.src = "./images/" + state.view + langSuffix + "-" + state.theme + ".png";
+        return "./images/" + view + langSuffix + "-" + state.theme + "." + ext;
       }
 
-      function applyTheme(next) {
+      function syncLoadingState() {
+        const activeSlide = slideByView.get(state.view);
+        const ready = Boolean(activeSlide && activeSlide.classList.contains("loaded"));
+        const failed = Boolean(activeSlide && activeSlide.dataset.failed === "1");
+        if (stage) stage.classList.toggle("is-loading", !ready);
+        if (!ready && loadingText) {
+          const activeBtn = tabs.find((b) => b.getAttribute("data-view") === state.view);
+          const label = activeBtn ? activeBtn.textContent.trim() : "";
+          if (failed) {
+            loadingText.textContent =
+              state.lang === "en" ? "Image failed to load — click tab again to retry" : "图片加载失败，再次点击标签重试";
+          } else {
+            loadingText.textContent =
+              state.lang === "en"
+                ? (label ? "Loading " + label + "..." : "Loading screenshot...")
+                : (label ? "正在加载「" + label + "」..." : "正在加载截图...");
+          }
+        }
+      }
+
+      function syncShowcaseActive() {
+        tabs.forEach((t) => {
+          const on = t.getAttribute("data-view") === state.view;
+          t.classList.toggle("active", on);
+          t.setAttribute("aria-selected", String(on));
+        });
+        slides.forEach((s) => {
+          const on = s.getAttribute("data-view") === state.view;
+          s.classList.toggle("active", on);
+        });
+        syncLoadingState();
+      }
+
+      function loadSlide(slide, priority, force = false) {
+        const view = slide.getAttribute("data-view");
+        const target = imagePath(view, "webp");
+        if (!force && slide.dataset.targetSrc === target) {
+          if (slide.complete && slide.naturalWidth > 0) {
+            slide.classList.add("loaded");
+          }
+          return;
+        }
+        slide.dataset.targetSrc = target;
+        slide.dataset.fallbackUsed = "0";
+        slide.dataset.failed = "0";
+        slide.classList.remove("loaded");
+        if ("fetchPriority" in slide) {
+          slide.fetchPriority = priority;
+        }
+        slide.src = force ? target + "?r=" + Date.now() : target;
+        if (slide.complete && slide.naturalWidth > 0) {
+          slide.classList.add("loaded");
+        }
+      }
+
+      function syncShowcaseSources() {
+        const activeSlide = slideByView.get(state.view);
+        if (activeSlide) loadSlide(activeSlide, "high");
+        slides.forEach((slide) => {
+          if (slide !== activeSlide) loadSlide(slide, "low");
+        });
+        syncLoadingState();
+      }
+
+      slides.forEach((slide) => {
+        slide.addEventListener("load", () => {
+          if (slide.naturalWidth > 0) {
+            slide.dataset.failed = "0";
+            slide.classList.add("loaded");
+            syncLoadingState();
+          }
+        });
+        slide.addEventListener("error", () => {
+          const view = slide.getAttribute("data-view");
+          if (slide.dataset.fallbackUsed !== "1") {
+            slide.dataset.fallbackUsed = "1";
+            slide.src = imagePath(view, "png");
+          } else {
+            slide.dataset.failed = "1";
+            syncLoadingState();
+          }
+        });
+      });
+
+      function selectView(nextView) {
+        if (!nextView || !slideByView.has(nextView)) return;
+        state.view = nextView;
+        const activeSlide = slideByView.get(state.view);
+        if (activeSlide && activeSlide.dataset.failed === "1") {
+          loadSlide(activeSlide, "high", true);
+        } else if (activeSlide && !activeSlide.classList.contains("loaded") && "fetchPriority" in activeSlide) {
+          activeSlide.fetchPriority = "high";
+        }
+        syncShowcaseActive();
+      }
+
+      function applyTheme(next, syncImages = true) {
         state.theme = next === "light" ? "light" : "dark";
         html.setAttribute("data-theme", state.theme);
-        themeBtn.textContent = state.theme === "dark" ? "☀" : "☾";
-        localStorage.setItem("niubia-theme", state.theme);
-        updateImage();
+        if (themeBtn) themeBtn.textContent = state.theme === "dark" ? "☀" : "☾";
+        safeSet("niubia-theme", state.theme);
+        if (syncImages) syncShowcaseSources();
       }
 
-      function applyLang(next) {
+      function applyLang(next, syncImages = true) {
         state.lang = next === "en" ? "en" : "zh";
         html.lang = state.lang === "zh" ? "zh-CN" : "en";
         langBtns.forEach((b) => {
@@ -1620,7 +1798,7 @@
           b.classList.toggle("active", on);
           b.setAttribute("aria-pressed", String(on));
         });
-        localStorage.setItem("niubia-lang", state.lang);
+        safeSet("niubia-lang", state.lang);
         const dict = I18N[state.lang];
         if (dict.doc_title) document.title = dict.doc_title;
         document.querySelectorAll("[data-i18n]").forEach((el) => {
@@ -1631,68 +1809,84 @@
           const k = el.getAttribute("data-i18n-html");
           if (dict[k]) el.innerHTML = dict[k];
         });
-        updateImage();
+        if (syncImages) syncShowcaseSources();
       }
 
-      tabs.forEach((btn) => {
-        btn.addEventListener("click", () => {
-          tabs.forEach((t) => t.classList.remove("active"));
-          btn.classList.add("active");
-          state.view = btn.getAttribute("data-view");
-          updateImage();
+      if (tabList) {
+        tabList.addEventListener("click", (e) => {
+          const btn = e.target instanceof Element ? e.target.closest(".tab-btn") : null;
+          if (!btn) return;
+          selectView(btn.getAttribute("data-view"));
         });
-      });
+        tabList.addEventListener("keydown", (e) => {
+          if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+          const idx = tabs.findIndex((t) => t.getAttribute("data-view") === state.view);
+          if (idx < 0) return;
+          e.preventDefault();
+          const nextIdx = (idx + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+          tabs[nextIdx].focus();
+          selectView(tabs[nextIdx].getAttribute("data-view"));
+        });
+      }
 
-      themeBtn.addEventListener("click", () => applyTheme(state.theme === "dark" ? "light" : "dark"));
+      if (themeBtn) {
+        themeBtn.addEventListener("click", () => applyTheme(state.theme === "dark" ? "light" : "dark"));
+      }
       langBtns.forEach((b) => {
         b.addEventListener("click", () => applyLang(b.getAttribute("data-lang")));
       });
 
-      copyBtn.addEventListener("click", () => {
-        const snippet = [
-          "git clone https://github.com/leiseek/niubia.git",
-          "cd niubia",
-          "cargo run -p niubia-desktop",
-          "cargo test --workspace",
-          "cargo build --release -p niubia-desktop --bin niubia"
-        ].join("\n");
-        navigator.clipboard?.writeText(snippet).then(() => {
-          copyBtn.textContent = I18N[state.lang].copied_btn;
-          setTimeout(() => {
-            copyBtn.textContent = I18N[state.lang].copy_btn;
-          }, 1600);
+      if (copyBtn) {
+        copyBtn.addEventListener("click", () => {
+          const snippet = [
+            "git clone https://github.com/leiseek/niubia.git",
+            "cd niubia",
+            "cargo run -p niubia-desktop",
+            "cargo test --workspace",
+            "cargo build --release -p niubia-desktop --bin niubia"
+          ].join("\n");
+          navigator.clipboard?.writeText(snippet).then(() => {
+            copyBtn.textContent = I18N[state.lang].copied_btn;
+            setTimeout(() => {
+              copyBtn.textContent = I18N[state.lang].copy_btn;
+            }, 1600);
+          });
         });
+      }
+
+      applyTheme(state.theme, false);
+      applyLang(state.lang, false);
+      syncShowcaseSources();
+      syncShowcaseActive();
+
+      // Hydrate latest GitHub Release tag & links non-blockingly after showcase starts loading
+      window.addEventListener("load", () => {
+        fetch("https://api.github.com/repos/leiseek/niubia/releases/latest")
+          .then((r) => (r.ok ? r.json() : null))
+          .then((rel) => {
+            if (!rel || !rel.tag_name || !Array.isArray(rel.assets)) return;
+            const tag = rel.tag_name;
+            document.getElementById("nav-version").textContent = tag;
+            document.getElementById("hero-ver").textContent = tag;
+            const zip = rel.assets.find((a) => a.name.endsWith(".zip"));
+            const exe = rel.assets.find((a) => a.name.endsWith(".exe"));
+            const sums = rel.assets.find((a) => a.name === "SHA256SUMS.txt");
+            if (zip) {
+              document.getElementById("nav-dl").href = zip.browser_download_url;
+              document.getElementById("hero-dl-zip").href = zip.browser_download_url;
+              document.getElementById("dl-zip").href = zip.browser_download_url;
+              document.getElementById("dl-zip-name").textContent = zip.name;
+            }
+            if (exe) {
+              document.getElementById("dl-exe").href = exe.browser_download_url;
+              document.getElementById("dl-exe-name").textContent = exe.name;
+            }
+            if (sums) {
+              document.getElementById("dl-sums").href = sums.browser_download_url;
+            }
+          })
+          .catch(() => {});
       });
-
-      applyTheme(state.theme);
-      applyLang(state.lang);
-
-      // Hydrate latest GitHub Release tag & links non-blockingly
-      fetch("https://api.github.com/repos/leiseek/niubia/releases/latest")
-        .then((r) => (r.ok ? r.json() : null))
-        .then((rel) => {
-          if (!rel || !rel.tag_name || !Array.isArray(rel.assets)) return;
-          const tag = rel.tag_name;
-          document.getElementById("nav-version").textContent = tag;
-          document.getElementById("hero-ver").textContent = tag;
-          const zip = rel.assets.find((a) => a.name.endsWith(".zip"));
-          const exe = rel.assets.find((a) => a.name.endsWith(".exe"));
-          const sums = rel.assets.find((a) => a.name === "SHA256SUMS.txt");
-          if (zip) {
-            document.getElementById("nav-dl").href = zip.browser_download_url;
-            document.getElementById("hero-dl-zip").href = zip.browser_download_url;
-            document.getElementById("dl-zip").href = zip.browser_download_url;
-            document.getElementById("dl-zip-name").textContent = zip.name;
-          }
-          if (exe) {
-            document.getElementById("dl-exe").href = exe.browser_download_url;
-            document.getElementById("dl-exe-name").textContent = exe.name;
-          }
-          if (sums) {
-            document.getElementById("dl-sums").href = sums.browser_download_url;
-          }
-        })
-        .catch(() => {});
     })();
   </script>
 </body>
