@@ -1,5 +1,5 @@
-use crate::theme::Palette;
-use gpui_kit::{canvas, point, px, IntoElement, PathBuilder, Styled};
+use crate::theme::{Palette, RADIUS_LG};
+use gpui_kit::{canvas, div, point, px, IntoElement, ParentElement, PathBuilder, Styled};
 
 // Exact 64x64 architectural Niubia Monolith "N" geometry (0px corners, 180-deg symmetry).
 fn paint_niubia_glyph(
@@ -60,7 +60,7 @@ pub fn brand_mark(p: Palette, size: f32) -> impl IntoElement {
 
 // Welcome hero emblem: architectural Niubia Monolith N framed on a drafting reticle.
 pub fn workspace_mark(p: Palette) -> impl IntoElement {
-    canvas(
+    let reticle = canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
             let mut rect_fill = |x: f32, y: f32, w: f32, h: f32, color| {
@@ -77,10 +77,9 @@ pub fn workspace_mark(p: Palette) -> impl IntoElement {
 
             let w = 88.0_f32;
             let h = 72.0_f32;
-            let grid = p.text_muted.opacity(if p.is_dark { 0.10 } else { 0.12 });
-            let rule = p.accent_brand.opacity(if p.is_dark { 0.22 } else { 0.20 });
+            let grid = p.text_muted.opacity(if p.is_dark { 0.09 } else { 0.11 });
+            let rule = p.accent_brand.opacity(if p.is_dark { 0.24 } else { 0.22 });
 
-            // Subtle architectural drafting reticle
             for gx in [12., 28., 44., 60., 76.] {
                 rect_fill(gx, 0., 0.75, h, grid);
             }
@@ -88,26 +87,39 @@ pub fn workspace_mark(p: Palette) -> impl IntoElement {
                 rect_fill(0., gy, w, 0.75, grid);
             }
 
-            // Sharp corner registration ticks
             let bx = 18.0_f32;
             let by = 10.0_f32;
             let tile = 52.0_f32;
-            rect_fill(bx - 4., by, 4., 1., rule);
-            rect_fill(bx, by - 4., 1., 4., rule);
-            rect_fill(bx + tile, by + tile - 1., 4., 1., rule);
-            rect_fill(bx + tile - 1., by + tile, 1., 4., rule);
-
-            // Obsidian / Porcelain substrate tile with 1px hairline frame
-            rect_fill(bx, by, tile, tile, p.surface);
-            rect_fill(bx, by, tile, 1., p.border_strong);
-            rect_fill(bx, by + tile - 1., tile, 1., p.border_subtle);
-            rect_fill(bx, by, 1., tile, p.border_subtle);
-            rect_fill(bx + tile - 1., by, 1., tile, p.border_subtle);
-
-            paint_niubia_glyph(window, bounds.origin + point(px(bx), px(by)), tile, p);
+            rect_fill(bx - 5., by + 4., 3., 1., rule);
+            rect_fill(bx + 4., by - 5., 1., 3., rule);
+            rect_fill(bx + tile + 2., by + tile - 5., 3., 1., rule);
+            rect_fill(bx + tile - 5., by + tile + 2., 1., 3., rule);
         },
     )
-    .w(px(88.))
-    .h(px(72.))
-    .flex_shrink_0()
+    .absolute()
+    .inset_0();
+
+    div()
+        .relative()
+        .w(px(88.))
+        .h(px(72.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .child(reticle)
+        .child(
+            div()
+                .relative()
+                .size(px(52.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(RADIUS_LG)
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.border_strong)
+                .shadow(p.card_shadow())
+                .child(brand_mark(p, 46.)),
+        )
 }

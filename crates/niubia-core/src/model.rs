@@ -5,6 +5,7 @@ use std::path::Path;
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
     Codex,
+    Claude,
     Grok,
     Kiro,
     Antigravity,
@@ -13,8 +14,9 @@ pub enum ProviderKind {
 
 impl ProviderKind {
     pub fn parse(value: &str) -> Option<Self> {
-        match value {
+        match value.trim().to_ascii_lowercase().as_str() {
             "codex" => Some(Self::Codex),
+            "claude" | "claude_code" | "claude-code" | "claudeagent" => Some(Self::Claude),
             "grok" => Some(Self::Grok),
             "kiro" => Some(Self::Kiro),
             "antigravity" => Some(Self::Antigravity),
@@ -26,6 +28,7 @@ impl ProviderKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Codex => "codex",
+            Self::Claude => "claude",
             Self::Grok => "grok",
             Self::Kiro => "kiro",
             Self::Antigravity => "antigravity",
@@ -36,6 +39,7 @@ impl ProviderKind {
     pub fn command_name(self) -> &'static str {
         match self {
             Self::Codex => "codex",
+            Self::Claude => "claude",
             Self::Grok => "grok",
             Self::Kiro => "kiro-cli",
             Self::Antigravity => "agy",
@@ -56,6 +60,8 @@ pub enum Command {
         workspace_path: String,
         provider: ProviderKind,
         model: Option<String>,
+        #[serde(default)]
+        reasoning_effort: Option<String>,
         full_access: bool,
     },
     SendTurn {
@@ -72,11 +78,18 @@ pub enum Command {
         thread_id: String,
         model: String,
     },
+    SetReasoningEffort {
+        command_id: String,
+        thread_id: String,
+        effort: Option<String>,
+    },
     SwitchProvider {
         command_id: String,
         thread_id: String,
         provider: ProviderKind,
         model: Option<String>,
+        #[serde(default)]
+        reasoning_effort: Option<String>,
     },
     SetFullAccess {
         command_id: String,
@@ -111,6 +124,10 @@ pub enum Command {
         command_id: String,
         thread_id: String,
     },
+    ProbeUsage {
+        command_id: String,
+        provider: ProviderKind,
+    },
 }
 
 impl Command {
@@ -120,6 +137,7 @@ impl Command {
             | Self::SendTurn { command_id, .. }
             | Self::CancelTurn { command_id, .. }
             | Self::SetModel { command_id, .. }
+            | Self::SetReasoningEffort { command_id, .. }
             | Self::SwitchProvider { command_id, .. }
             | Self::SetFullAccess { command_id, .. }
             | Self::RestoreCheckpoint { command_id, .. }
@@ -127,16 +145,18 @@ impl Command {
             | Self::TerminalOpen { command_id, .. }
             | Self::GitDiff { command_id, .. }
             | Self::GitCommit { command_id, .. }
-            | Self::GitPush { command_id, .. } => command_id,
+            | Self::GitPush { command_id, .. }
+            | Self::ProbeUsage { command_id, .. } => command_id,
         }
     }
 
     pub fn thread_id(&self) -> Option<&str> {
         match self {
-            Self::CreateThread { .. } | Self::TerminalOpen { .. } => None,
+            Self::CreateThread { .. } | Self::TerminalOpen { .. } | Self::ProbeUsage { .. } => None,
             Self::SendTurn { thread_id, .. }
             | Self::CancelTurn { thread_id, .. }
             | Self::SetModel { thread_id, .. }
+            | Self::SetReasoningEffort { thread_id, .. }
             | Self::SwitchProvider { thread_id, .. }
             | Self::SetFullAccess { thread_id, .. }
             | Self::RestoreCheckpoint { thread_id, .. }
@@ -176,6 +196,7 @@ pub struct ThreadState {
     pub worktree: Option<String>,
     pub provider: ProviderKind,
     pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
     pub full_access: bool,
     pub phase: String,
     pub session_ready: bool,
@@ -205,6 +226,8 @@ pub enum Job {
         workspace: String,
         provider: ProviderKind,
         model: Option<String>,
+        #[serde(default)]
+        reasoning_effort: Option<String>,
         full_access: bool,
     },
     StartTurn {
@@ -222,10 +245,17 @@ pub enum Job {
         model: String,
         transcript: String,
     },
+    SetReasoningEffort {
+        thread_id: String,
+        provider: ProviderKind,
+        effort: Option<String>,
+    },
     SwitchProvider {
         thread_id: String,
         provider: ProviderKind,
         model: Option<String>,
+        #[serde(default)]
+        reasoning_effort: Option<String>,
         full_access: bool,
         transcript: String,
     },
@@ -259,6 +289,9 @@ pub enum Job {
     GitPush {
         thread_id: String,
     },
+    ProbeUsage {
+        provider: ProviderKind,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -271,6 +304,32 @@ pub fn provider_args(kind: ProviderKind, full_access: bool, profile: &Path) -> V
     let profile = profile.to_string_lossy().to_string();
     match (kind, full_access) {
         (ProviderKind::Codex, _) => vec!["app-server".into()],
+        (ProviderKind::Claude, false) => vec![
+            "--print".into(),
+            "--input-format".into(),
+            "stream-json".into(),
+            "--output-format".into(),
+            "stream-json".into(),
+            "--verbose".into(),
+            "--include-partial-messages".into(),
+            "--permission-prompt-tool".into(),
+            "stdio".into(),
+            "--allow-dangerously-skip-permissions".into(),
+        ],
+        (ProviderKind::Claude, true) => vec![
+            "--print".into(),
+            "--input-format".into(),
+            "stream-json".into(),
+            "--output-format".into(),
+            "stream-json".into(),
+            "--verbose".into(),
+            "--include-partial-messages".into(),
+            "--permission-prompt-tool".into(),
+            "stdio".into(),
+            "--allow-dangerously-skip-permissions".into(),
+            "--permission-mode".into(),
+            "bypassPermissions".into(),
+        ],
         (ProviderKind::Grok, false) => vec![
             "--permission-mode".into(),
             "default".into(),
@@ -370,6 +429,7 @@ pub fn decide(command: &Command, thread: Option<&ThreadState>, facts: &Facts) ->
             workspace_path,
             provider,
             model,
+            reasoning_effort,
             full_access,
         } => {
             if !facts.binary_exists {
@@ -387,6 +447,7 @@ pub fn decide(command: &Command, thread: Option<&ThreadState>, facts: &Facts) ->
                     workspace: workspace_path.clone(),
                     provider: *provider,
                     model: model.clone(),
+                    reasoning_effort: reasoning_effort.clone(),
                     full_access: *full_access,
                 }],
             )
@@ -463,11 +524,30 @@ pub fn decide(command: &Command, thread: Option<&ThreadState>, facts: &Facts) ->
                 }],
             )
         }
+        Command::SetReasoningEffort {
+            command_id,
+            thread_id,
+            effort,
+        } => {
+            let Some(thread) = thread else {
+                return reject(command_id, Some(thread_id.clone()), "missing_thread");
+            };
+            accept(
+                command_id,
+                Some(thread_id.clone()),
+                vec![Job::SetReasoningEffort {
+                    thread_id: thread_id.clone(),
+                    provider: thread.provider,
+                    effort: effort.clone(),
+                }],
+            )
+        }
         Command::SwitchProvider {
             command_id,
             thread_id,
             provider,
             model,
+            reasoning_effort,
         } => {
             let Some(thread) = thread else {
                 return reject(command_id, Some(thread_id.clone()), "missing_thread");
@@ -482,6 +562,7 @@ pub fn decide(command: &Command, thread: Option<&ThreadState>, facts: &Facts) ->
                     thread_id: thread_id.clone(),
                     provider: *provider,
                     model: model.clone(),
+                    reasoning_effort: reasoning_effort.clone(),
                     full_access: thread.full_access,
                     transcript: bound_transcript(&thread.messages),
                 }],
@@ -581,6 +662,21 @@ pub fn decide(command: &Command, thread: Option<&ThreadState>, facts: &Facts) ->
                 thread_id: thread_id.clone(),
             }],
         ),
+        Command::ProbeUsage {
+            command_id,
+            provider,
+        } => {
+            if !facts.binary_exists {
+                return reject(command_id, None, "binary_missing");
+            }
+            accept(
+                command_id,
+                None,
+                vec![Job::ProbeUsage {
+                    provider: *provider,
+                }],
+            )
+        }
     }
 }
 
@@ -596,6 +692,7 @@ mod tests {
             worktree: None,
             provider,
             model: None,
+            reasoning_effort: None,
             full_access: false,
             phase: "idle".into(),
             session_ready: true,
@@ -672,6 +769,7 @@ mod tests {
                 workspace_path: "w".into(),
                 provider: ProviderKind::Grok,
                 model: None,
+                reasoning_effort: None,
                 full_access: false,
             },
             None,

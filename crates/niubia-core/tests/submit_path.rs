@@ -24,6 +24,7 @@ fn temp_dir(prefix: &str) -> PathBuf {
 fn binaries(path: PathBuf) -> std::collections::HashMap<ProviderKind, PathBuf> {
     [
         ProviderKind::Codex,
+        ProviderKind::Claude,
         ProviderKind::Grok,
         ProviderKind::Kiro,
         ProviderKind::Antigravity,
@@ -43,6 +44,7 @@ fn fake_bin() -> PathBuf {
 }
 
 fn open_core(settings: Settings) -> Core {
+    std::env::set_var("NIUBIA_DISABLE_NETWORK_PROBE", "1");
     let home = temp_dir("niubia-home");
     Core::open_with(home, binaries(fake_bin()), settings).unwrap()
 }
@@ -158,6 +160,7 @@ fn create_thread(core: &Core, repo: &Path, provider: ProviderKind, full_access: 
         workspace_path: repo.display().to_string(),
         provider,
         model: None,
+        reasoning_effort: None,
         full_access,
     });
     assert!(
@@ -258,6 +261,7 @@ fn duplicate_command_id() {
         workspace_path: repo.display().to_string(),
         provider: ProviderKind::Grok,
         model: None,
+        reasoning_effort: None,
         full_access: false,
     };
     let first = core.submit(command.clone());
@@ -287,6 +291,7 @@ fn missing_binary() {
         workspace_path: "D:/no/such/repo".into(),
         provider: ProviderKind::Grok,
         model: None,
+        reasoning_effort: None,
         full_access: false,
     });
     assert!(started.elapsed() < Duration::from_secs(2));
@@ -341,6 +346,7 @@ fn handoff_thread_id() {
         thread_id: thread_id.clone(),
         provider: ProviderKind::Codex,
         model: Some("codex-handoff".into()),
+        reasoning_effort: None,
     });
     assert!(receipt.accepted, "{receipt:?}");
     assert_eq!(receipt.thread_id.as_deref(), Some(thread_id.as_str()));
@@ -630,6 +636,7 @@ fn e2e_cross_provider_handoff() {
         thread_id: thread_id.clone(),
         provider: ProviderKind::Antigravity,
         model: None,
+        reasoning_effort: None,
     });
     assert_eq!(receipt.thread_id.as_deref(), Some(thread_id.as_str()));
     let log = wait_log(&core, |text| {
@@ -876,4 +883,516 @@ fn terminal_open_records_output() {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn all_providers_record_token_usage_cost_and_limits() {
+    let repo = init_repo();
+    let core = open_core(Settings::default());
+
+    let cases = [
+        (ProviderKind::Codex, 258_400u64, true),
+        (ProviderKind::Claude, 1_000_000u64, false),
+        (ProviderKind::Grok, 256_000u64, false),
+        (ProviderKind::Kiro, 200_000u64, false),
+        (ProviderKind::Antigravity, 1_000_000u64, false),
+        (ProviderKind::Zcode, 128_000u64, true),
+    ];
+
+    for (provider, expected_limit, expect_estimated) in cases {
+        let tid = create_thread(&core, &repo, provider, false);
+        send_turn(&core, &tid, "measure usage");
+        let snap = wait_until(&core, &tid, |snap| {
+            snap.phase == "completed" && snap.usage.effective_total_tokens() > 0
+        });
+        assert!(
+            snap.usage.effective_total_tokens() > 0,
+            "{provider:?} usage missing: {:?}",
+            snap.usage
+        );
+        assert_eq!(
+            snap.usage.context_limit,
+            Some(expected_limit),
+            "{provider:?} context limit mismatch: {:?}",
+            snap.usage
+        );
+        assert!(
+            snap.usage.cost_usd.is_some_and(|c| c > 0.0),
+            "{provider:?} cost missing: {:?}",
+            snap.usage
+        );
+        assert_eq!(
+            snap.usage.cost_estimated, expect_estimated,
+            "{provider:?} cost_estimated mismatch: {:?}",
+            snap.usage
+        );
+        assert!(
+            snap.usage.turns >= 1,
+            "{provider:?} turns: {:?}",
+            snap.usage
+        );
+    }
+
+    let probe = core.submit(Command::ProbeUsage {
+        command_id: unique("probe-codex"),
+        provider: ProviderKind::Codex,
+    });
+    assert!(probe.accepted, "{probe:?}");
+    wait_idle(&core);
+
+    let summaries = core.provider_usage_summaries();
+    assert_eq!(summaries.len(), 6);
+    for summary in &summaries {
+        assert!(
+            summary.total_tokens > 0,
+            "{:?} summary tokens empty: {summary:?}",
+            summary.provider
+        );
+        assert!(
+            summary.has_cost && summary.cost_usd > 0.0,
+            "{:?} summary cost empty: {summary:?}",
+            summary.provider
+        );
+    }
+    let codex = summaries
+        .iter()
+        .find(|s| s.provider == ProviderKind::Codex)
+        .expect("codex summary");
+    assert_eq!(codex.plan.as_deref(), Some("pro"));
+    assert_eq!(codex.rate_limits.len(), 2);
+    assert!((codex.rate_limits[0].used_percent - 24.0).abs() < 0.01);
+    assert!((codex.rate_limits[1].used_percent - 11.0).abs() < 0.01);
+}
+
+#[test]
+fn usage_periods_filter_tokens_and_cost() {
+    use niubia_core::UsagePeriod;
+    use rusqlite::{params, Connection};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let core = open_core(Settings::default());
+    let db_path = core.home().join("state.sqlite");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let conn = Connection::open(&db_path).expect("open sqlite");
+
+    // Seed events across distinct age buckets on the same provider.
+    let rows = [
+        (
+            "t-now",
+            "codex",
+            "gpt-5.3-codex",
+            10_000i64,
+            0.05f64,
+            now - 30,
+        ),
+        (
+            "t-3d",
+            "codex",
+            "gpt-5.3-codex",
+            20_000,
+            0.10,
+            now - 3 * 86_400,
+        ),
+        (
+            "t-10d",
+            "codex",
+            "gpt-5.3-codex",
+            30_000,
+            0.15,
+            now - 10 * 86_400,
+        ),
+        (
+            "t-20d",
+            "codex",
+            "gpt-5.3-codex",
+            40_000,
+            0.20,
+            now - 20 * 86_400,
+        ),
+        (
+            "t-45d",
+            "codex",
+            "gpt-5.3-codex",
+            50_000,
+            0.25,
+            now - 45 * 86_400,
+        ),
+    ];
+    for (tid, prov, model, toks, cost, ts) in rows {
+        conn.execute(
+            "INSERT INTO usage_events(
+                thread_id, provider, model, input_tokens, output_tokens,
+                total_tokens, cost_usd, cost_estimated, turns, created_at
+             ) VALUES (?1, ?2, ?3, ?4, 0, ?4, ?5, 0, 1, ?6)",
+            params![tid, prov, model, toks, cost, ts],
+        )
+        .expect("insert usage event");
+    }
+    drop(conn);
+
+    let codex_for = |period: UsagePeriod| {
+        core.provider_usage_summaries_for(period)
+            .into_iter()
+            .find(|s| s.provider == ProviderKind::Codex)
+            .expect("codex")
+    };
+
+    let p24 = codex_for(UsagePeriod::Last24h);
+    let p7 = codex_for(UsagePeriod::Last7d);
+    let p14 = codex_for(UsagePeriod::Last14d);
+    let p30 = codex_for(UsagePeriod::Last30d);
+    let pall = codex_for(UsagePeriod::All);
+
+    assert_eq!(p24.total_tokens, 10_000);
+    assert!((p24.cost_usd - 0.05).abs() < 1e-6);
+    assert_eq!(p24.threads, 1);
+
+    assert_eq!(p7.total_tokens, 30_000);
+    assert!((p7.cost_usd - 0.15).abs() < 1e-6);
+    assert_eq!(p7.threads, 2);
+
+    assert_eq!(p14.total_tokens, 60_000);
+    assert!((p14.cost_usd - 0.30).abs() < 1e-6);
+
+    assert_eq!(p30.total_tokens, 100_000);
+    assert!((p30.cost_usd - 0.50).abs() < 1e-6);
+
+    assert_eq!(pall.total_tokens, 150_000);
+    assert!((pall.cost_usd - 0.75).abs() < 1e-6);
+    assert_eq!(pall.threads, 5);
+
+    let t7 = core.period_thread_usages(UsagePeriod::Last7d);
+    assert_eq!(t7.len(), 2);
+    assert_eq!(t7.get("t-now").unwrap().effective_total_tokens(), 10_000);
+    assert_eq!(t7.get("t-3d").unwrap().effective_total_tokens(), 20_000);
+}
+
+#[test]
+fn dynamic_pricing_catalog_reprices_new_model_estimated_costs() {
+    use niubia_core::{ModelPrice, PricingCatalog, UsagePeriod};
+    use rusqlite::{params, Connection};
+    use std::collections::HashMap;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    std::env::set_var("NIUBIA_DISABLE_NETWORK_PROBE", "1");
+    let core = open_core(Settings::default());
+    let db_path = core.home().join("state.sqlite");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let conn = Connection::open(&db_path).expect("open sqlite");
+    conn.execute(
+        "INSERT INTO threads(id, workspace, provider, model, full_access, phase, session_ready)
+         VALUES ('t-new-model', '.', 'codex', 'gpt-7-frontier', 0, 'completed', 1)",
+        [],
+    )
+    .expect("insert thread");
+    // 1,000,000 input (500,000 cached) + 500,000 output tokens with initial stale estimate $0.01.
+    conn.execute(
+        "INSERT INTO thread_usage(
+            thread_id, input_tokens, cached_input_tokens, output_tokens, total_tokens,
+            cost_usd, cost_estimated, turns, updated_at
+         ) VALUES ('t-new-model', 1000000, 500000, 500000, 1500000, 0.01, 1, 1, ?1)",
+        params![now],
+    )
+    .expect("insert thread_usage");
+    conn.execute(
+        "INSERT INTO usage_events(
+            thread_id, provider, model, input_tokens, cached_input_tokens, output_tokens,
+            total_tokens, cost_usd, cost_estimated, turns, created_at
+         ) VALUES ('t-new-model', 'codex', 'gpt-7-frontier', 1000000, 500000, 500000, 1500000, 0.01, 1, 1, ?1)",
+        params![now],
+    )
+    .expect("insert usage_events");
+    drop(conn);
+
+    // Deliver dynamic pricing for brand-new model `openai/gpt-7-frontier`:
+    // input=$4/M, cache_read=$0.40/M, output=$20/M
+    // Expected cost: 0.5M * $4 + 0.5M * $0.40 + 0.5M * $20 = $2.00 + $0.20 + $10.00 = $12.20.
+    let mut models = HashMap::new();
+    models.insert(
+        "openai/gpt-7-frontier".to_string(),
+        ModelPrice {
+            input_per_m: 4.0,
+            cache_read_per_m: 0.4,
+            output_per_m: 20.0,
+            context_window: Some(512_000),
+            context_tiers: Vec::new(),
+        },
+    );
+    core.apply_pricing_catalog(PricingCatalog {
+        fetched_at: now as u64,
+        source: "openrouter".into(),
+        models,
+    });
+
+    assert_eq!(core.pricing_status().model_count, 1);
+    let snap = core.snapshot("t-new-model").expect("snapshot");
+    let cost = snap.usage.cost_usd.expect("repriced thread cost");
+    assert!((cost - 12.20).abs() < 1e-6, "got {cost}");
+
+    let codex = core
+        .provider_usage_summaries_for(UsagePeriod::Today)
+        .into_iter()
+        .find(|s| s.provider == ProviderKind::Codex)
+        .expect("codex summary");
+    assert!(
+        (codex.cost_usd - 12.20).abs() < 1e-6,
+        "summary got {}",
+        codex.cost_usd
+    );
+}
+
+#[test]
+fn reasoning_effort_propagates_across_all_providers() {
+    let repo = init_repo();
+
+    // 1. Codex: carries `effort` on `turn/start` without restarting native thread.
+    let codex = open_core(Settings::default());
+    let codex_tid = create_thread(&codex, &repo, ProviderKind::Codex, false);
+    let starts = method_count(&log_text(&codex), "thread/start");
+    let r = codex.submit(Command::SetReasoningEffort {
+        command_id: unique("codex-eff"),
+        thread_id: codex_tid.clone(),
+        effort: Some("ultra".into()),
+    });
+    assert!(r.accepted, "{r:?}");
+    wait_idle(&codex);
+    assert_eq!(
+        codex
+            .snapshot(&codex_tid)
+            .unwrap()
+            .reasoning_effort
+            .as_deref(),
+        Some("ultra")
+    );
+    send_turn(&codex, &codex_tid, "codex effort check");
+    wait_until(&codex, &codex_tid, |s| s.phase == "completed");
+    let codex_log = log_text(&codex);
+    assert!(
+        codex_log
+            .lines()
+            .any(|l| l.contains("\"method\":\"turn/start\"") && l.contains("\"effort\":\"ultra\"")),
+        "{}",
+        tail(&codex_log)
+    );
+    assert_eq!(method_count(&codex_log, "thread/start"), starts);
+
+    // 2. Grok: sends ACP `session/set_config_option` with `configId: "reasoning_effort"`.
+    let grok = open_core(Settings::default());
+    let grok_tid = create_thread(&grok, &repo, ProviderKind::Grok, false);
+    assert!(
+        grok.submit(Command::SetReasoningEffort {
+            command_id: unique("grok-eff"),
+            thread_id: grok_tid,
+            effort: Some("xhigh".into()),
+        })
+        .accepted
+    );
+    let grok_log = wait_log(&grok, |t| {
+        t.contains("\"configId\":\"reasoning_effort\"") && t.contains("\"value\":\"xhigh\"")
+    });
+    assert!(grok_log.contains("session/set_config_option"));
+
+    // 3. Kiro: sends ACP `session/set_config_option` with `configId: "effort"`.
+    let kiro = open_core(Settings::default());
+    let kiro_tid = create_thread(&kiro, &repo, ProviderKind::Kiro, false);
+    assert!(
+        kiro.submit(Command::SetReasoningEffort {
+            command_id: unique("kiro-eff"),
+            thread_id: kiro_tid,
+            effort: Some("max".into()),
+        })
+        .accepted
+    );
+    let kiro_log = wait_log(&kiro, |t| {
+        t.contains("\"configId\":\"effort\"") && t.contains("\"value\":\"max\"")
+    });
+    assert!(kiro_log.contains("session/set_config_option"));
+
+    // 4. Antigravity: encodes grouped family suffix (`gemini-4-neon-xhigh`) on `model`.
+    let agy = open_core(Settings::default());
+    let agy_tid = create_thread(&agy, &repo, ProviderKind::Antigravity, false);
+    assert!(
+        agy.submit(Command::SetModel {
+            command_id: unique("agy-model"),
+            thread_id: agy_tid.clone(),
+            model: "gemini-4-neon".into(),
+        })
+        .accepted
+    );
+    assert!(
+        agy.submit(Command::SetReasoningEffort {
+            command_id: unique("agy-eff"),
+            thread_id: agy_tid,
+            effort: Some("xhigh".into()),
+        })
+        .accepted
+    );
+    let agy_log = wait_log(&agy, |t| {
+        t.contains("\"configId\":\"model\"") && t.contains("\"value\":\"gemini-4-neon-xhigh\"")
+    });
+    assert!(agy_log.contains("gemini-4-neon-xhigh"));
+
+    // 5. ZCode: sends `session/setThoughtLevel` with `thoughtLevel`.
+    let zcode = open_core(Settings::default());
+    let zcode_tid = create_thread(&zcode, &repo, ProviderKind::Zcode, false);
+    assert!(
+        zcode
+            .submit(Command::SetReasoningEffort {
+                command_id: unique("zcode-eff"),
+                thread_id: zcode_tid,
+                effort: Some("max".into()),
+            })
+            .accepted
+    );
+    let zcode_log = wait_log(&zcode, |t| {
+        t.contains("session/setThoughtLevel") && t.contains("\"thoughtLevel\":\"max\"")
+    });
+    assert!(zcode_log.contains("session/setThoughtLevel"));
+}
+
+#[test]
+fn claude_stream_json_full_lifecycle() {
+    let repo = init_repo();
+    let core = open_core(Settings::default());
+
+    // 1. Bootstrap Claude thread (stream-json bidirectional protocol + initialize catalog/plan).
+    let tid = create_thread(&core, &repo, ProviderKind::Claude, false);
+    let launches = core.launches();
+    assert_eq!(launches.len(), 1);
+    assert!(
+        launches[0].args.iter().any(|a| a == "--input-format")
+            && launches[0]
+                .args
+                .iter()
+                .any(|a| a == "--permission-prompt-tool")
+            && launches[0]
+                .args
+                .iter()
+                .any(|a| a == "--allow-dangerously-skip-permissions"),
+        "unexpected claude args: {:?}",
+        launches[0].args
+    );
+    assert!(!launches[0].args.iter().any(|a| a == "bypassPermissions"));
+
+    // 2. Prompt turn: streaming text_delta + usage/cost + rate_limit_event.
+    send_turn(&core, &tid, "remember CLAUDE_ALPHA");
+    let done = wait_until(&core, &tid, |s| s.phase == "completed");
+    assert!(
+        done.messages
+            .iter()
+            .any(|(r, b)| r == "assistant" && b.contains("echo:remember CLAUDE_ALPHA")),
+        "missing assistant reply: {:?}",
+        done.messages
+    );
+    assert_eq!(done.usage.input_tokens, 10_000);
+    assert_eq!(done.usage.cached_input_tokens, 8_000);
+    assert_eq!(done.usage.output_tokens, 1_500);
+    assert_eq!(done.usage.context_limit, Some(1_000_000));
+    assert!((done.usage.cost_usd.unwrap() - 0.042).abs() < 1e-6);
+    assert!(!done.usage.cost_estimated);
+
+    let claude_summary = core
+        .provider_usage_summaries()
+        .into_iter()
+        .find(|s| s.provider == ProviderKind::Claude)
+        .expect("claude summary");
+    assert_eq!(claude_summary.plan.as_deref(), Some("MAX"));
+    assert!(claude_summary
+        .rate_limits
+        .iter()
+        .any(|w| w.id == "five_hour" && (w.used_percent - 22.0).abs() < 0.01));
+
+    // 3. Tool permission approval round-trip (`can_use_tool` -> `control_response` allow).
+    send_turn(&core, &tid, "PLEASE_APPROVE run shell");
+    let pending = wait_until(&core, &tid, |s| s.approval_option_id.is_some());
+    assert_eq!(pending.approval_request_id.as_deref(), Some("perm-9177"));
+    assert_eq!(pending.approval_option_id.as_deref(), Some("Bash"));
+    let ans = core.submit(Command::AnswerApproval {
+        command_id: unique("claude-approve"),
+        thread_id: tid.clone(),
+        provider_request_id: "perm-9177".into(),
+        option_id: "Bash".into(),
+    });
+    assert!(ans.accepted, "{ans:?}");
+    wait_until(&core, &tid, |s| {
+        s.phase == "completed" && s.messages.len() >= 4
+    });
+    let log = log_text(&core);
+    assert!(
+        log.lines().any(|l| {
+            l.starts_with("C ")
+                && l.contains("\"behavior\":\"allow\"")
+                && l.contains("\"toolUseID\":\"toolu_01test\"")
+                && l.contains("\"request_id\":\"perm-9177\"")
+        }),
+        "missing claude approval control_response\n{}",
+        tail(&log)
+    );
+
+    // 4. Live SetModel, SetReasoningEffort, and SetFullAccess without restarting process.
+    assert!(
+        core.submit(Command::SetModel {
+            command_id: unique("claude-model"),
+            thread_id: tid.clone(),
+            model: "claude-opus-5-5".into(),
+        })
+        .accepted
+    );
+    assert!(
+        core.submit(Command::SetReasoningEffort {
+            command_id: unique("claude-effort"),
+            thread_id: tid.clone(),
+            effort: Some("max".into()),
+        })
+        .accepted
+    );
+    assert!(
+        core.submit(Command::SetFullAccess {
+            command_id: unique("claude-yolo"),
+            thread_id: tid.clone(),
+            enabled: true,
+        })
+        .accepted
+    );
+    let log = wait_log(&core, |t| {
+        t.contains("\"subtype\":\"set_model\"")
+            && t.contains("claude-opus-5-5")
+            && t.contains("\"subtype\":\"apply_flag_settings\"")
+            && t.contains("\"effortLevel\":\"max\"")
+            && t.contains("\"subtype\":\"set_permission_mode\"")
+            && t.contains("\"mode\":\"bypassPermissions\"")
+    });
+    assert_eq!(
+        core.launches().len(),
+        1,
+        "claude live controls should not restart process\n{}",
+        tail(&log)
+    );
+
+    // 5. Checkpoint restore resets worktree and respawns Claude with bounded transcript.
+    wait_idle(&core);
+    let snap = wait_until(&core, &tid, |s| s.checkpoint_id.is_some());
+    let worktree = PathBuf::from(snap.worktree.as_ref().unwrap());
+    let cp_id = snap.checkpoint_id.clone().expect("checkpoint id");
+    let before_marker = fs::read_to_string(worktree.join("marker.txt")).unwrap();
+    fs::write(worktree.join("marker.txt"), "mutated\n").unwrap();
+    let restore = core.submit(Command::RestoreCheckpoint {
+        command_id: unique("claude-restore"),
+        thread_id: tid.clone(),
+        checkpoint_id: cp_id,
+    });
+    assert!(restore.accepted, "{restore:?}");
+    let restored = wait_until(&core, &tid, |s| s.restore_result.is_some());
+    assert_eq!(restored.restore_result.as_deref(), Some("restored"));
+    assert_eq!(
+        fs::read_to_string(worktree.join("marker.txt")).unwrap(),
+        before_marker
+    );
+    assert_eq!(core.launches().len(), 2);
 }

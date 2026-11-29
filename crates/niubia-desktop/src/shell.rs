@@ -1,10 +1,15 @@
-use crate::i18n::Lang;
+use crate::i18n::{Lang, Notice};
+use crate::logos::{provider_icon, ModelSelectItem, ProviderSelectItem};
 use crate::providers::{
-    is_binary_available, provider_accent, provider_display_name, provider_index,
-    provider_short_badge, resolve_binaries, PROVIDERS,
+    auto_detect_binary, is_binary_available, provider_accent, provider_display_name,
+    resolve_binaries_with_overrides, PROVIDERS,
 };
-use crate::theme::{apply_theme, Palette};
-use crate::{NewThread, ToggleSidebar};
+use crate::settings::{AppPrefs, ConnectivityState, SendShortcut, SettingsSection};
+use crate::theme::{
+    apply_theme_with_typography, Palette, RADIUS_COMPOSER, RADIUS_LG, RADIUS_MD, RADIUS_SM,
+    RADIUS_XS,
+};
+use crate::{NewThread, OpenSettings, ToggleSidebar};
 use gpui_kit::{
     assets::IconName as AssetIcon,
     component::{
@@ -14,7 +19,7 @@ use gpui_kit::{
         diff::{Diff, DiffFile, DiffMode, DiffState},
         empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle},
         h_flex,
-        input::{Input, InputEvent, InputState, Textarea, TextareaState},
+        input::{InputEvent, InputState, Textarea, TextareaState},
         notification::{Notification, NotificationType},
         progress::ProgressCircle,
         scroll::ScrollableElement as _,
@@ -28,10 +33,14 @@ use gpui_kit::{
     div, linear_color_stop, linear_gradient,
     prelude::FluentBuilder as _,
     px, relative, App, AppContext as _, Context, Entity, FocusHandle, Focusable, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement, PathPromptOptions, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled, Subscription, Window,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement, PathPromptOptions, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Window,
 };
-use niubia_core::{Command, Core, ProviderKind, ThreadSnapshot};
+use niubia_core::{
+    provider_model_catalog_fallback, Command, Core, LaunchRecord, ModelInfo, PricingStatus,
+    ProviderKind, ProviderUsageSummary, RateLimitWindow, StorageStats, ThreadSnapshot, ThreadUsage,
+    UsagePeriod,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,26 +55,45 @@ struct DiffFileSummary {
 }
 
 pub struct NiubiaShell {
-    core: Option<Core>,
+    pub(crate) core: Option<Core>,
     open_error: Option<String>,
-    binaries: HashMap<ProviderKind, PathBuf>,
+    pub(crate) binaries: HashMap<ProviderKind, PathBuf>,
     threads: Vec<ThreadSnapshot>,
-    selected_id: Option<String>,
-    active_snap: Option<ThreadSnapshot>,
-    workspace: String,
-    workspace_is_git: bool,
+    pub(crate) provider_usages: Vec<ProviderUsageSummary>,
+    pub(crate) period_thread_usages: HashMap<String, ThreadUsage>,
+    pub(crate) usage_period: UsagePeriod,
+    pub(crate) pricing_status: PricingStatus,
+    pub(crate) pricing_overrides_count: usize,
+    pub(crate) selected_id: Option<String>,
+    pub(crate) active_snap: Option<ThreadSnapshot>,
+    pub(crate) workspace: String,
+    pub(crate) workspace_is_git: bool,
 
-    draft_provider: ProviderKind,
-    draft_full_access: bool,
+    pub(crate) prefs: AppPrefs,
+    pub(crate) visible_provider_list: Vec<ProviderKind>,
+    pub(crate) draft_provider: ProviderKind,
+    pub(crate) draft_model: Option<String>,
+    pub(crate) draft_effort: Option<String>,
+    pub(crate) draft_full_access: bool,
+    model_options_provider: ProviderKind,
+    model_catalog: Vec<ModelInfo>,
+    effort_levels: Vec<String>,
+    pub(crate) pending_models_refresh: bool,
 
-    lang: Lang,
-    dark_mode: bool,
+    pub(crate) lang: Lang,
+    pub(crate) dark_mode: bool,
     sidebar_open: bool,
     agents_expanded: bool,
-    diff_open: bool,
-    diff_mode: DiffMode,
+    pub(crate) usage_open: bool,
+    pub(crate) settings_open: bool,
+    pub(crate) settings_section: SettingsSection,
+    pub(crate) connectivity_state: ConnectivityState,
+    pub(crate) storage_stats: StorageStats,
+    pub(crate) recent_launches: Vec<LaunchRecord>,
+    pub(crate) diff_open: bool,
+    pub(crate) diff_mode: DiffMode,
 
-    status_notice: Option<String>,
+    status_notice: Option<Notice>,
     diff_source_signature: String,
     diff_file_count: usize,
     diff_files: Vec<DiffFileSummary>,
@@ -74,14 +102,24 @@ pub struct NiubiaShell {
     selected_diff_file: Option<String>,
     diff_fallback_note: Option<String>,
     syncing_select: bool,
+    syncing_model_select: bool,
+    syncing_effort_select: bool,
+    pub(crate) syncing_settings_selects: bool,
     last_message_count: usize,
+    last_polled_revision: u64,
 
     focus_handle: FocusHandle,
     transcript_scroll: ScrollHandle,
-    composer_input: Entity<TextareaState>,
-    model_input: Entity<InputState>,
+    pub(crate) composer_input: Entity<TextareaState>,
+    model_select: Entity<SelectState<SearchableVec<ModelSelectItem>>>,
+    effort_select: Entity<SelectState<SearchableVec<SharedString>>>,
     commit_input: Entity<TextareaState>,
-    provider_select: Entity<SelectState<SearchableVec<SharedString>>>,
+    provider_select: Entity<SelectState<SearchableVec<ProviderSelectItem>>>,
+    pub(crate) proxy_input: Entity<InputState>,
+    pub(crate) settings_bin_inputs: Vec<Entity<InputState>>,
+    pub(crate) settings_model_selects: Vec<Entity<SelectState<SearchableVec<ModelSelectItem>>>>,
+    pub(crate) settings_effort_selects: Vec<Entity<SelectState<SearchableVec<SharedString>>>>,
+    pub(crate) settings_effort_levels: Vec<Vec<String>>,
     diff_state: Entity<DiffState>,
     _subscriptions: Vec<Subscription>,
 }
@@ -94,20 +132,30 @@ impl Focusable for NiubiaShell {
 
 impl NiubiaShell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let binaries = resolve_binaries();
-        let (core, open_error) = match Core::open(home_dir(), binaries.clone()) {
+        let initial_binaries = resolve_binaries_with_overrides(&HashMap::new());
+        let (core, open_error) = match Core::open(home_dir(), initial_binaries.clone()) {
             Ok(core) => (Some(core), None),
             Err(err) => (None, Some(err)),
         };
 
+        let prefs = AppPrefs::load(core.as_ref());
+        let binaries = resolve_binaries_with_overrides(&prefs.binary_overrides());
+        if let Some(core) = core.as_ref() {
+            core.set_binaries(binaries.clone());
+        }
+
         let saved_lang = core.as_ref().and_then(|c| c.get_kv("ui.lang"));
         let lang = Lang::from_kv(saved_lang.as_deref());
+        gpui_kit::component::set_locale(lang.component_locale());
 
         let saved_theme = core.as_ref().and_then(|c| c.get_kv("ui.theme"));
         let dark_mode = saved_theme.as_deref() != Some("light");
-        if !dark_mode {
-            apply_theme(ThemeMode::Light, Some(window), cx);
-        }
+        let theme_mode = if dark_mode {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        apply_theme_with_typography(theme_mode, &prefs.typography, Some(window), cx);
 
         let mut workspace = core
             .as_ref()
@@ -118,21 +166,79 @@ impl NiubiaShell {
         }
         let workspace_is_git = check_is_git(&workspace);
 
-        let default_provider = PROVIDERS
-            .iter()
-            .copied()
-            .find(|kind| is_binary_available(&binaries, *kind))
-            .unwrap_or(ProviderKind::Codex);
+        let visible_provider_list = prefs.visible_providers();
+        let default_provider = prefs.preferred_draft_provider(&binaries);
+        let default_agent_prefs = prefs.agent(default_provider);
 
         let strings = lang.t();
         let composer_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(3, 7)
-                .submit_on_enter(true)
+                .submit_on_enter(prefs.send_shortcut.submit_on_enter())
                 .placeholder(strings.welcome_composer_placeholder)
         });
-        let model_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(strings.model_placeholder));
+        let initial_catalog: Vec<ModelInfo> = core
+            .as_ref()
+            .map(|c| c.provider_model_catalog(default_provider))
+            .unwrap_or_else(|| provider_model_catalog_fallback(default_provider));
+        let draft_model = default_agent_prefs
+            .default_model
+            .clone()
+            .filter(|m| initial_catalog.iter().any(|x| x.id.eq_ignore_ascii_case(m)));
+        let model_items = build_model_select_items(
+            default_provider,
+            strings.model_placeholder,
+            &initial_catalog,
+            draft_model.as_deref(),
+            dark_mode,
+        );
+        let initial_model_ix = draft_model
+            .as_deref()
+            .and_then(|sel| {
+                model_items
+                    .iter()
+                    .position(|item| item.value.as_ref().eq_ignore_ascii_case(sel))
+            })
+            .unwrap_or(0);
+        let model_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(model_items),
+                Some(IndexPath::new(initial_model_ix)),
+                window,
+                cx,
+            )
+            .searchable(true)
+        });
+        let (initial_effort_levels, initial_effort_default) =
+            resolve_effort_for_model(&initial_catalog, draft_model.as_deref());
+        let draft_effort = default_agent_prefs.default_effort.clone().and_then(|e| {
+            initial_effort_levels
+                .iter()
+                .find(|l| l.eq_ignore_ascii_case(&e))
+                .cloned()
+        });
+        let effort_items = build_effort_select_items(
+            lang,
+            &initial_effort_levels,
+            initial_effort_default.as_deref(),
+        );
+        let initial_effort_ix = draft_effort
+            .as_deref()
+            .and_then(|e| {
+                initial_effort_levels
+                    .iter()
+                    .position(|l| l.eq_ignore_ascii_case(e))
+            })
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let effort_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(effort_items),
+                Some(IndexPath::new(initial_effort_ix)),
+                window,
+                cx,
+            )
+        });
         let commit_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(3, 6)
@@ -140,18 +246,101 @@ impl NiubiaShell {
                 .placeholder(strings.commit_placeholder)
         });
 
-        let provider_items: Vec<SharedString> = PROVIDERS
+        let provider_items: Vec<ProviderSelectItem> = visible_provider_list
             .iter()
-            .map(|kind| SharedString::from(provider_display_name(*kind)))
+            .map(|kind| {
+                ProviderSelectItem::new(
+                    *kind,
+                    provider_display_name(*kind),
+                    dark_mode,
+                    is_binary_available(&binaries, *kind),
+                )
+            })
             .collect();
+        let initial_prov_ix = visible_provider_list
+            .iter()
+            .position(|k| *k == default_provider)
+            .unwrap_or(0);
         let provider_select = cx.new(|cx| {
             SelectState::new(
                 SearchableVec::new(provider_items),
-                Some(IndexPath::new(provider_index(default_provider))),
+                Some(IndexPath::new(initial_prov_ix)),
                 window,
                 cx,
             )
         });
+
+        let proxy_initial = prefs.network.custom_proxy.clone();
+        let proxy_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(strings.settings_proxy_url_placeholder)
+                .default_value(proxy_initial)
+        });
+
+        let mut settings_bin_inputs = Vec::with_capacity(PROVIDERS.len());
+        let mut settings_model_selects = Vec::with_capacity(PROVIDERS.len());
+        let mut settings_effort_selects = Vec::with_capacity(PROVIDERS.len());
+        let mut settings_effort_levels = Vec::with_capacity(PROVIDERS.len());
+        for kind in PROVIDERS {
+            let ap = prefs.agent(kind);
+            let ph = auto_detect_binary(kind)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| format!("{}.exe", kind.command_name()));
+            let bin_val = ap.bin_override.clone();
+            settings_bin_inputs.push(cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(ph)
+                    .default_value(bin_val)
+            }));
+
+            let catalog: Vec<ModelInfo> = core
+                .as_ref()
+                .map(|c| c.provider_model_catalog(kind))
+                .unwrap_or_else(|| provider_model_catalog_fallback(kind));
+            let m_items = build_model_select_items(
+                kind,
+                strings.model_placeholder,
+                &catalog,
+                ap.default_model.as_deref(),
+                dark_mode,
+            );
+            let m_ix = ap
+                .default_model
+                .as_deref()
+                .and_then(|sel| {
+                    m_items
+                        .iter()
+                        .position(|item| item.value.as_ref().eq_ignore_ascii_case(sel))
+                })
+                .unwrap_or(0);
+            settings_model_selects.push(cx.new(|cx| {
+                SelectState::new(
+                    SearchableVec::new(m_items),
+                    Some(IndexPath::new(m_ix)),
+                    window,
+                    cx,
+                )
+                .searchable(true)
+            }));
+
+            let (levels, def_lvl) = resolve_effort_for_model(&catalog, ap.default_model.as_deref());
+            let e_items = build_effort_select_items(lang, &levels, def_lvl.as_deref());
+            let e_ix = ap
+                .default_effort
+                .as_deref()
+                .and_then(|e| levels.iter().position(|l| l.eq_ignore_ascii_case(e)))
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            settings_effort_levels.push(levels);
+            settings_effort_selects.push(cx.new(|cx| {
+                SelectState::new(
+                    SearchableVec::new(e_items),
+                    Some(IndexPath::new(e_ix)),
+                    window,
+                    cx,
+                )
+            }));
+        }
 
         let diff_state = cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx));
 
@@ -160,18 +349,115 @@ impl NiubiaShell {
             &composer_input,
             window,
             |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter { shift: false, .. } => this.submit_composer(window, cx),
+                InputEvent::PressEnter { secondary, shift } => {
+                    let should_submit = match this.prefs.send_shortcut {
+                        SendShortcut::Enter => !shift || *secondary,
+                        SendShortcut::CtrlEnter => *secondary,
+                    };
+                    if should_submit {
+                        this.submit_composer(window, cx);
+                    }
+                }
                 InputEvent::Focus | InputEvent::Blur => cx.notify(),
                 _ => {}
             },
         ));
         subscriptions.push(cx.subscribe_in(
-            &model_input,
+            &proxy_input,
             window,
-            |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::PressEnter { .. } => this.apply_model(window, cx),
-                InputEvent::Change if this.selected_id.is_some() => cx.notify(),
-                _ => {}
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.save_custom_proxy(window, cx);
+                }
+            },
+        ));
+        for (idx, kind) in PROVIDERS.into_iter().enumerate() {
+            let bin_entity = settings_bin_inputs[idx].clone();
+            subscriptions.push(cx.subscribe_in(
+                &bin_entity,
+                window,
+                move |this, state, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        let val = state.read(cx).value().to_string();
+                        this.apply_agent_bin_override(kind, val, window, cx);
+                    }
+                },
+            ));
+            let model_entity = settings_model_selects[idx].clone();
+            subscriptions.push(cx.subscribe_in(
+                &model_entity,
+                window,
+                move |this, _, event: &SelectEvent<SearchableVec<ModelSelectItem>>, window, cx| {
+                    if this.syncing_settings_selects {
+                        return;
+                    }
+                    let SelectEvent::Confirm(value) = event;
+                    let chosen = value
+                        .as_ref()
+                        .map(|v| v.as_ref().trim())
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_string);
+                    this.set_agent_default_model(kind, chosen, window, cx);
+                },
+            ));
+            let effort_entity = settings_effort_selects[idx].clone();
+            subscriptions.push(cx.subscribe_in(
+                &effort_entity,
+                window,
+                move |this, state, event: &SelectEvent<SearchableVec<SharedString>>, window, cx| {
+                    if this.syncing_settings_selects {
+                        return;
+                    }
+                    let SelectEvent::Confirm(_) = event;
+                    let row = state
+                        .read(cx)
+                        .selected_index(cx)
+                        .map(|ix| ix.row)
+                        .unwrap_or(0);
+                    let chosen = if row == 0 {
+                        None
+                    } else {
+                        this.settings_effort_levels[idx].get(row - 1).cloned()
+                    };
+                    this.set_agent_default_effort(kind, chosen, window, cx);
+                },
+            ));
+        }
+        subscriptions.push(cx.subscribe_in(
+            &model_select,
+            window,
+            |this, _, event: &SelectEvent<SearchableVec<ModelSelectItem>>, window, cx| {
+                if this.syncing_model_select {
+                    return;
+                }
+                let SelectEvent::Confirm(value) = event;
+                let chosen = value
+                    .as_ref()
+                    .map(|v| v.as_ref().trim())
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string);
+                this.on_select_model(chosen, window, cx);
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &effort_select,
+            window,
+            |this, state, event: &SelectEvent<SearchableVec<SharedString>>, window, cx| {
+                if this.syncing_effort_select {
+                    return;
+                }
+                let SelectEvent::Confirm(_) = event;
+                let row = state
+                    .read(cx)
+                    .selected_index(cx)
+                    .map(|ix| ix.row)
+                    .unwrap_or(0);
+                let chosen = if row == 0 {
+                    None
+                } else {
+                    this.effort_levels.get(row - 1).cloned()
+                };
+                this.on_select_effort(chosen, window, cx);
             },
         ));
         subscriptions.push(cx.subscribe_in(
@@ -186,41 +472,87 @@ impl NiubiaShell {
         subscriptions.push(cx.subscribe_in(
             &provider_select,
             window,
-            |this, _, event: &SelectEvent<SearchableVec<SharedString>>, window, cx| {
+            |this, _, event: &SelectEvent<SearchableVec<ProviderSelectItem>>, window, cx| {
                 if this.syncing_select {
                     return;
                 }
-                if let SelectEvent::Confirm(Some(value)) = event {
-                    if let Some(kind) = PROVIDERS
-                        .iter()
-                        .copied()
-                        .find(|k| provider_display_name(*k) == value.as_ref())
-                    {
-                        this.on_select_provider(kind, window, cx);
-                    }
+                if let SelectEvent::Confirm(Some(kind)) = event {
+                    this.on_select_provider(*kind, window, cx);
                 }
             },
         ));
 
+        let saved_period = core.as_ref().and_then(|c| c.get_kv("ui.usage_period"));
+        let usage_period = saved_period
+            .as_deref()
+            .and_then(UsagePeriod::parse)
+            .unwrap_or(UsagePeriod::Today);
+
         let threads = core.as_ref().map(|c| c.list_threads()).unwrap_or_default();
+        let provider_usages = core
+            .as_ref()
+            .map(|c| c.provider_usage_summaries_for(usage_period))
+            .unwrap_or_else(|| {
+                PROVIDERS
+                    .iter()
+                    .copied()
+                    .map(ProviderUsageSummary::empty)
+                    .collect()
+            });
+        let period_thread_usages = core
+            .as_ref()
+            .map(|c| c.period_thread_usages(usage_period))
+            .unwrap_or_default();
+        let pricing_status = core
+            .as_ref()
+            .map(|c| c.pricing_status())
+            .unwrap_or_default();
+        let pricing_overrides_count = core
+            .as_ref()
+            .map(|c| c.pricing_overrides_count())
+            .unwrap_or(0);
+        let storage_stats = core.as_ref().map(|c| c.storage_stats()).unwrap_or_default();
+        let recent_launches = core.as_ref().map(|c| c.launches()).unwrap_or_default();
+        let initial_diff_mode = prefs.default_diff_mode;
+        let initial_full_access = prefs.default_full_access;
+        let initial_revision = core.as_ref().map(|c| c.revision()).unwrap_or(0);
 
         let shell = Self {
             core,
             open_error,
             binaries,
             threads,
+            provider_usages,
+            period_thread_usages,
+            usage_period,
+            pricing_status,
+            pricing_overrides_count,
             selected_id: None,
             active_snap: None,
             workspace,
             workspace_is_git,
+            prefs,
+            visible_provider_list,
             draft_provider: default_provider,
-            draft_full_access: false,
+            draft_model,
+            draft_effort,
+            draft_full_access: initial_full_access,
+            model_options_provider: default_provider,
+            model_catalog: initial_catalog,
+            effort_levels: initial_effort_levels,
+            pending_models_refresh: false,
             lang,
             dark_mode,
             sidebar_open: true,
             agents_expanded: false,
+            usage_open: false,
+            settings_open: false,
+            settings_section: SettingsSection::General,
+            connectivity_state: ConnectivityState::Idle,
+            storage_stats,
+            recent_launches,
             diff_open: false,
-            diff_mode: DiffMode::Unified,
+            diff_mode: initial_diff_mode,
             status_notice: None,
             diff_source_signature: String::new(),
             diff_file_count: 0,
@@ -230,13 +562,23 @@ impl NiubiaShell {
             selected_diff_file: None,
             diff_fallback_note: None,
             syncing_select: false,
+            syncing_model_select: false,
+            syncing_effort_select: false,
+            syncing_settings_selects: false,
             last_message_count: 0,
+            last_polled_revision: initial_revision,
             focus_handle: cx.focus_handle(),
             transcript_scroll: ScrollHandle::new(),
             composer_input,
-            model_input,
+            model_select,
+            effort_select,
             commit_input,
             provider_select,
+            proxy_input,
+            settings_bin_inputs,
+            settings_model_selects,
+            settings_effort_selects,
+            settings_effort_levels,
             diff_state,
             _subscriptions: subscriptions,
         };
@@ -257,7 +599,7 @@ impl NiubiaShell {
         shell
     }
 
-    fn palette(&self) -> Palette {
+    pub(crate) fn palette(&self) -> Palette {
         Palette::of(self.dark_mode)
     }
 
@@ -266,10 +608,43 @@ impl NiubiaShell {
             return;
         };
 
+        let active_prov = self
+            .active_snap
+            .as_ref()
+            .and_then(|s| ProviderKind::parse(&s.provider))
+            .unwrap_or(self.draft_provider);
+        let rev = core.revision();
+        if rev == self.last_polled_revision && active_prov == self.model_options_provider {
+            return;
+        }
+        self.last_polled_revision = rev;
+
         let next_threads = core.list_threads();
         let threads_changed = threads_signature(&self.threads) != threads_signature(&next_threads);
         if threads_changed {
             self.threads = next_threads;
+        }
+
+        let next_usages = core.provider_usage_summaries_for(self.usage_period);
+        let usages_changed =
+            usages_signature(&self.provider_usages) != usages_signature(&next_usages);
+        if usages_changed {
+            self.provider_usages = next_usages;
+        }
+        if threads_changed || usages_changed {
+            self.period_thread_usages = core.period_thread_usages(self.usage_period);
+        }
+        let next_pricing = core.pricing_status();
+        let pricing_changed = next_pricing != self.pricing_status;
+        if pricing_changed {
+            self.pricing_status = next_pricing;
+        }
+
+        let next_catalog = core.provider_model_catalog(active_prov);
+        let models_changed =
+            active_prov != self.model_options_provider || next_catalog != self.model_catalog;
+        if models_changed {
+            self.pending_models_refresh = true;
         }
 
         let next_snap = self.selected_id.as_deref().and_then(|id| core.snapshot(id));
@@ -293,7 +668,7 @@ impl NiubiaShell {
             self.sync_diff_from_snapshot(cx);
         }
 
-        if threads_changed || snap_changed {
+        if threads_changed || usages_changed || pricing_changed || models_changed || snap_changed {
             cx.notify();
         }
     }
@@ -380,15 +755,15 @@ impl NiubiaShell {
         cx.notify();
     }
 
-    fn notify_toast(
+    pub(crate) fn notify_toast(
         &mut self,
         kind: NotificationType,
-        message: impl Into<String>,
+        notice: Notice,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = message.into();
-        self.status_notice = Some(text.clone());
+        let text = notice.text(self.lang);
+        self.status_notice = Some(notice);
         window.push_notification(Notification::new().with_type(kind).message(text), cx);
         cx.notify();
     }
@@ -405,17 +780,147 @@ impl NiubiaShell {
         });
     }
 
-    fn sync_provider_select(
+    pub(crate) fn sync_provider_select(
         &mut self,
         kind: ProviderKind,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut list = self.prefs.visible_providers();
+        if !list.contains(&kind) {
+            list.push(kind);
+        }
+        let items: Vec<ProviderSelectItem> = list
+            .iter()
+            .map(|k| {
+                ProviderSelectItem::new(
+                    *k,
+                    provider_display_name(*k),
+                    self.dark_mode,
+                    is_binary_available(&self.binaries, *k),
+                )
+            })
+            .collect();
+        let target_ix = list.iter().position(|k| *k == kind).unwrap_or(0);
+        let list_changed = list != self.visible_provider_list;
+        self.visible_provider_list = list;
         self.syncing_select = true;
         self.provider_select.update(cx, |state, cx| {
-            state.set_selected_index(Some(IndexPath::new(provider_index(kind))), window, cx);
+            if list_changed {
+                state.set_items(SearchableVec::new(items), window, cx);
+            }
+            state.set_selected_index(Some(IndexPath::new(target_ix)), window, cx);
         });
         self.syncing_select = false;
+    }
+
+    pub(crate) fn rebuild_provider_select_items(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self
+            .active_snap
+            .as_ref()
+            .and_then(|s| ProviderKind::parse(&s.provider))
+            .unwrap_or(self.draft_provider);
+        self.visible_provider_list.clear();
+        self.sync_provider_select(current, window, cx);
+    }
+
+    pub(crate) fn apply_draft_provider(
+        &mut self,
+        provider: ProviderKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.draft_provider = provider;
+        let catalog = self.provider_catalog_for(provider);
+        let ap = self.prefs.agent(provider);
+        self.draft_model = ap
+            .default_model
+            .filter(|m| catalog.iter().any(|x| x.id.eq_ignore_ascii_case(m)));
+        let draft_model = self.draft_model.clone();
+        self.sync_provider_select(provider, window, cx);
+        self.sync_model_select(provider, draft_model.as_deref(), window, cx);
+        self.draft_effort = self.sync_effort_select(
+            draft_model.as_deref(),
+            ap.default_effort.as_deref(),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn provider_catalog_for(&self, provider: ProviderKind) -> Vec<ModelInfo> {
+        self.core
+            .as_ref()
+            .map(|c| c.provider_model_catalog(provider))
+            .unwrap_or_else(|| provider_model_catalog_fallback(provider))
+    }
+
+    pub(crate) fn sync_model_select(
+        &mut self,
+        provider: ProviderKind,
+        selected_model: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let catalog = self.provider_catalog_for(provider);
+        let default_label = self.lang.t().model_placeholder;
+        let selected_clean = selected_model.map(str::trim).filter(|s| !s.is_empty());
+        let items = build_model_select_items(
+            provider,
+            default_label,
+            &catalog,
+            selected_clean,
+            self.dark_mode,
+        );
+        let target_ix = selected_clean
+            .and_then(|sel| {
+                items
+                    .iter()
+                    .position(|item| item.value.as_ref().eq_ignore_ascii_case(sel))
+            })
+            .unwrap_or(0);
+
+        self.model_options_provider = provider;
+        self.model_catalog = catalog;
+        self.pending_models_refresh = false;
+        self.syncing_model_select = true;
+        self.model_select.update(cx, |state, cx| {
+            state.set_items(SearchableVec::new(items), window, cx);
+            state.set_selected_index(Some(IndexPath::new(target_ix)), window, cx);
+        });
+        self.syncing_model_select = false;
+    }
+
+    pub(crate) fn sync_effort_select(
+        &mut self,
+        selected_model: Option<&str>,
+        selected_effort: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let (levels, default_lvl) = resolve_effort_for_model(&self.model_catalog, selected_model);
+        let valid_effort = selected_effort
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .and_then(|e| levels.iter().find(|l| l.eq_ignore_ascii_case(e)).cloned());
+        let items = build_effort_select_items(self.lang, &levels, default_lvl.as_deref());
+        let target_ix = valid_effort
+            .as_deref()
+            .and_then(|e| levels.iter().position(|l| l.eq_ignore_ascii_case(e)))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+
+        self.effort_levels = levels;
+        self.syncing_effort_select = true;
+        self.effort_select.update(cx, |state, cx| {
+            state.set_items(SearchableVec::new(items), window, cx);
+            state.set_selected_index(Some(IndexPath::new(target_ix)), window, cx);
+        });
+        self.syncing_effort_select = false;
+        valid_effort
     }
 
     fn sync_controls_for_thread(
@@ -424,21 +929,26 @@ impl NiubiaShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(kind) = ProviderKind::parse(&snap.provider) {
-            self.sync_provider_select(kind, window, cx);
-        }
-        let model = snap.model.clone().unwrap_or_default();
-        self.model_input.update(cx, |state, cx| {
-            state.set_value(model, window, cx);
-        });
+        let kind = ProviderKind::parse(&snap.provider).unwrap_or(self.draft_provider);
+        self.sync_provider_select(kind, window, cx);
+        self.sync_model_select(kind, snap.model.as_deref(), window, cx);
+        self.sync_effort_select(
+            snap.model.as_deref(),
+            snap.reasoning_effort.as_deref(),
+            window,
+            cx,
+        );
         self.sync_composer_placeholder(window, cx);
     }
 
     fn open_new_thread_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.usage_open = false;
+        self.settings_open = false;
         if self.selected_id.is_none() {
             self.composer_input.update(cx, |state, cx| {
                 state.focus(window, cx);
             });
+            cx.notify();
             return;
         }
         self.selected_id = None;
@@ -451,10 +961,12 @@ impl NiubiaShell {
         self.diff_additions = 0;
         self.diff_deletions = 0;
         self.selected_diff_file = None;
-        self.model_input.update(cx, |state, cx| {
-            state.set_value("", window, cx);
-        });
         self.sync_provider_select(self.draft_provider, window, cx);
+        let draft_model = self.draft_model.clone();
+        let draft_effort = self.draft_effort.clone();
+        self.sync_model_select(self.draft_provider, draft_model.as_deref(), window, cx);
+        self.draft_effort =
+            self.sync_effort_select(draft_model.as_deref(), draft_effort.as_deref(), window, cx);
         self.sync_composer_placeholder(window, cx);
         self.composer_input.update(cx, |state, cx| {
             state.focus(window, cx);
@@ -464,6 +976,8 @@ impl NiubiaShell {
 
     fn select_thread(&mut self, thread_id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.status_notice = None;
+        self.usage_open = false;
+        self.settings_open = false;
         self.selected_id = Some(thread_id.clone());
         self.active_snap = self.core.as_ref().and_then(|c| c.snapshot(&thread_id));
         self.last_message_count = self
@@ -482,7 +996,7 @@ impl NiubiaShell {
         cx.notify();
     }
 
-    fn browse_workspace(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn browse_workspace(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let prompt = SharedString::from(self.lang.t().choose_repo);
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -511,48 +1025,52 @@ impl NiubiaShell {
         .detach();
     }
 
-    fn rescan_binaries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let binaries = resolve_binaries();
+    pub(crate) fn rescan_binaries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let binaries = resolve_binaries_with_overrides(&self.prefs.binary_overrides());
         self.binaries = binaries.clone();
-        if let Ok(core) = Core::open(home_dir(), binaries) {
+        if let Some(core) = &self.core {
+            core.set_binaries(binaries);
+        } else if let Ok(core) = Core::open(home_dir(), binaries) {
             self.core = Some(core);
             self.open_error = None;
         }
-        self.notify_toast(
-            NotificationType::Info,
-            self.lang.t().status_path_rescanned,
-            window,
-            cx,
-        );
+        self.sync_settings_inputs_lang(window, cx);
+        self.notify_toast(NotificationType::Info, Notice::PathRescanned, window, cx);
     }
 
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.dark_mode = !self.dark_mode;
-        let mode = if self.dark_mode {
-            ThemeMode::Dark
-        } else {
-            ThemeMode::Light
-        };
-        apply_theme(mode, Some(window), cx);
-        if let Some(core) = &self.core {
-            core.set_kv("ui.theme", if self.dark_mode { "dark" } else { "light" });
-        }
-        cx.notify();
+        self.set_theme_mode(!self.dark_mode, window, cx);
     }
 
-    fn toggle_lang(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_lang(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.lang = self.lang.toggle();
+        gpui_kit::component::set_locale(self.lang.component_locale());
         if let Some(core) = &self.core {
             core.set_kv("ui.lang", self.lang.as_kv());
         }
         let strings = self.lang.t();
-        self.model_input.update(cx, |state, cx| {
-            state.set_placeholder(strings.model_placeholder, window, cx);
-        });
         self.commit_input.update(cx, |state, cx| {
             state.set_placeholder(strings.commit_placeholder, window, cx);
         });
+        let active_prov = self
+            .active_snap
+            .as_ref()
+            .and_then(|s| ProviderKind::parse(&s.provider))
+            .unwrap_or(self.draft_provider);
+        let cur_model = self
+            .active_snap
+            .as_ref()
+            .map(|s| s.model.clone())
+            .unwrap_or_else(|| self.draft_model.clone());
+        let cur_effort = self
+            .active_snap
+            .as_ref()
+            .map(|s| s.reasoning_effort.clone())
+            .unwrap_or_else(|| self.draft_effort.clone());
+        self.sync_model_select(active_prov, cur_model.as_deref(), window, cx);
+        self.sync_effort_select(cur_model.as_deref(), cur_effort.as_deref(), window, cx);
         self.sync_composer_placeholder(window, cx);
+        self.sync_settings_inputs_lang(window, cx);
         cx.notify();
     }
 
@@ -563,38 +1081,34 @@ impl NiubiaShell {
         cx: &mut Context<Self>,
     ) {
         let Some(core) = self.core.as_ref() else {
-            self.notify_toast(
-                NotificationType::Error,
-                self.lang.t().db_open_error_title,
-                window,
-                cx,
-            );
+            self.notify_toast(NotificationType::Error, Notice::DbOpenError, window, cx);
             return;
         };
         let workspace = self.workspace.trim().to_string();
         if workspace.is_empty() || !self.workspace_is_git {
-            self.notify_toast(
-                NotificationType::Warning,
-                self.lang.t().repo_required_hint,
-                window,
-                cx,
-            );
+            self.notify_toast(NotificationType::Warning, Notice::RepoRequired, window, cx);
             return;
         }
         core.set_kv("workspace", &workspace);
 
-        let model = optional_text(self.model_input.read(cx).value().as_ref());
+        let model = self.draft_model.clone();
+        let reasoning_effort = self.draft_effort.clone();
         let receipt = core.submit(Command::CreateThread {
             command_id: command_id("create"),
             workspace_path: workspace,
             provider: self.draft_provider,
             model,
+            reasoning_effort,
             full_access: self.draft_full_access,
         });
 
         if !receipt.accepted {
-            let msg = self.lang.reason_text(receipt.reason.as_deref());
-            self.notify_toast(NotificationType::Warning, msg, window, cx);
+            self.notify_toast(
+                NotificationType::Warning,
+                Notice::Reason(receipt.reason),
+                window,
+                cx,
+            );
             return;
         }
 
@@ -633,7 +1147,7 @@ impl NiubiaShell {
         self.composer_input.update(cx, |state, cx| {
             state.focus(window, cx);
         });
-        self.status_notice = Some(self.lang.t().status_creating.to_string());
+        self.status_notice = Some(Notice::Creating);
         cx.notify();
     }
 
@@ -642,7 +1156,7 @@ impl NiubiaShell {
         if text.trim().is_empty() {
             self.notify_toast(
                 NotificationType::Warning,
-                self.lang.reason_text(Some("empty_text")),
+                Notice::Reason(Some("empty_text".into())),
                 window,
                 cx,
             );
@@ -666,7 +1180,7 @@ impl NiubiaShell {
             self.composer_input.update(cx, |state, cx| {
                 state.set_value("", window, cx);
             });
-            self.status_notice = Some(self.lang.t().status_sent.to_string());
+            self.status_notice = Some(Notice::Sent);
             self.active_snap = core.snapshot(&thread_id);
             self.last_message_count = self
                 .active_snap
@@ -676,8 +1190,12 @@ impl NiubiaShell {
             self.transcript_scroll.scroll_to_bottom();
             cx.notify();
         } else {
-            let msg = self.lang.reason_text(receipt.reason.as_deref());
-            self.notify_toast(NotificationType::Warning, msg, window, cx);
+            self.notify_toast(
+                NotificationType::Warning,
+                Notice::Reason(receipt.reason),
+                window,
+                cx,
+            );
         }
     }
 
@@ -690,15 +1208,14 @@ impl NiubiaShell {
             thread_id: id,
         });
         if receipt.accepted {
+            self.notify_toast(NotificationType::Info, Notice::CancelSent, window, cx);
+        } else {
             self.notify_toast(
-                NotificationType::Info,
-                self.lang.t().status_cancel_sent,
+                NotificationType::Warning,
+                Notice::Reason(receipt.reason),
                 window,
                 cx,
             );
-        } else {
-            let msg = self.lang.reason_text(receipt.reason.as_deref());
-            self.notify_toast(NotificationType::Warning, msg, window, cx);
         }
     }
 
@@ -713,7 +1230,7 @@ impl NiubiaShell {
         else {
             self.notify_toast(
                 NotificationType::Warning,
-                self.lang.reason_text(Some("no_pending_approval")),
+                Notice::Reason(Some("no_pending_approval".into())),
                 window,
                 cx,
             );
@@ -727,15 +1244,14 @@ impl NiubiaShell {
         });
         if receipt.accepted {
             self.active_snap = core.snapshot(&id);
+            self.notify_toast(NotificationType::Success, Notice::ApprovalSent, window, cx);
+        } else {
             self.notify_toast(
-                NotificationType::Success,
-                self.lang.t().status_approval_sent,
+                NotificationType::Warning,
+                Notice::Reason(receipt.reason),
                 window,
                 cx,
             );
-        } else {
-            let msg = self.lang.reason_text(receipt.reason.as_deref());
-            self.notify_toast(NotificationType::Warning, msg, window, cx);
         }
     }
 
@@ -746,12 +1262,8 @@ impl NiubiaShell {
         cx: &mut Context<Self>,
     ) {
         let Some(id) = self.selected_id.clone() else {
-            self.draft_provider = provider;
-            self.sync_provider_select(provider, window, cx);
+            self.apply_draft_provider(provider, window, cx);
             cx.notify();
-            return;
-        };
-        let Some(core) = self.core.as_ref() else {
             return;
         };
         if self
@@ -762,23 +1274,49 @@ impl NiubiaShell {
         {
             return;
         }
-        let model = optional_text(self.model_input.read(cx).value().as_ref());
+        let next_catalog = self.provider_catalog_for(provider);
+        let cur_model = self.active_snap.as_ref().and_then(|s| s.model.clone());
+        let carried_model =
+            cur_model.filter(|m| next_catalog.iter().any(|x| x.id.eq_ignore_ascii_case(m)));
+        let (next_levels, _) = resolve_effort_for_model(&next_catalog, carried_model.as_deref());
+        let cur_effort = self
+            .active_snap
+            .as_ref()
+            .and_then(|s| s.reasoning_effort.clone());
+        let carried_effort =
+            cur_effort.filter(|e| next_levels.iter().any(|l| l.eq_ignore_ascii_case(e)));
+        let Some(core) = self.core.as_ref() else {
+            return;
+        };
         let receipt = core.submit(Command::SwitchProvider {
             command_id: command_id("switch"),
             thread_id: id.clone(),
             provider,
-            model,
+            model: carried_model.clone(),
+            reasoning_effort: carried_effort.clone(),
         });
         if receipt.accepted {
             self.active_snap = core.snapshot(&id);
             self.threads = core.list_threads();
             self.sync_provider_select(provider, window, cx);
-            self.notify_toast(
-                NotificationType::Info,
-                self.lang.t().status_switching,
+            let updated_model = self
+                .active_snap
+                .as_ref()
+                .and_then(|s| s.model.clone())
+                .or(carried_model);
+            let updated_effort = self
+                .active_snap
+                .as_ref()
+                .and_then(|s| s.reasoning_effort.clone())
+                .or(carried_effort);
+            self.sync_model_select(provider, updated_model.as_deref(), window, cx);
+            self.sync_effort_select(
+                updated_model.as_deref(),
+                updated_effort.as_deref(),
                 window,
                 cx,
             );
+            self.notify_toast(NotificationType::Info, Notice::Switching, window, cx);
         } else {
             if let Some(prev) = self
                 .active_snap
@@ -787,25 +1325,42 @@ impl NiubiaShell {
             {
                 self.sync_provider_select(prev, window, cx);
             }
-            let msg = self.lang.reason_text(receipt.reason.as_deref());
-            self.notify_toast(NotificationType::Warning, msg, window, cx);
-        }
-    }
-
-    fn apply_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.selected_id.clone() else {
-            return;
-        };
-        let Some(core) = self.core.as_ref() else {
-            return;
-        };
-        let Some(model) = optional_text(self.model_input.read(cx).value().as_ref()) else {
             self.notify_toast(
                 NotificationType::Warning,
-                self.lang.t().status_model_empty,
+                Notice::Reason(receipt.reason),
                 window,
                 cx,
             );
+        }
+    }
+
+    fn on_select_model(
+        &mut self,
+        model: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.selected_id.clone() else {
+            self.draft_model = model.clone();
+            let cur_effort = self.draft_effort.clone();
+            self.draft_effort =
+                self.sync_effort_select(model.as_deref(), cur_effort.as_deref(), window, cx);
+            cx.notify();
+            return;
+        };
+        let Some(model) = model else {
+            // Existing threads cannot unset their model back to blank via SetModel;
+            // keep the currently active model selected in the dropdown.
+            if let Some(snap) = self.active_snap.clone() {
+                let kind = ProviderKind::parse(&snap.provider).unwrap_or(self.draft_provider);
+                self.sync_model_select(kind, snap.model.as_deref(), window, cx);
+                self.sync_effort_select(
+                    snap.model.as_deref(),
+                    snap.reasoning_effort.as_deref(),
+                    window,
+                    cx,
+                );
+            }
             return;
         };
         if self
@@ -816,23 +1371,104 @@ impl NiubiaShell {
         {
             return;
         }
+        let Some(core) = self.core.as_ref() else {
+            return;
+        };
         let receipt = core.submit(Command::SetModel {
             command_id: command_id("model"),
             thread_id: id.clone(),
-            model,
+            model: model.clone(),
+        });
+        if receipt.accepted {
+            let prev_effort = self
+                .active_snap
+                .as_ref()
+                .and_then(|s| s.reasoning_effort.clone());
+            let (next_levels, _) = resolve_effort_for_model(&self.model_catalog, Some(&model));
+            let effort_still_valid = prev_effort
+                .as_deref()
+                .is_some_and(|e| next_levels.iter().any(|l| l.eq_ignore_ascii_case(e)));
+            if prev_effort.is_some() && !effort_still_valid {
+                let _ = core.submit(Command::SetReasoningEffort {
+                    command_id: command_id("effort-clamp"),
+                    thread_id: id.clone(),
+                    effort: None,
+                });
+            }
+            self.active_snap = core.snapshot(&id);
+            self.threads = core.list_threads();
+            let cur_effort = self
+                .active_snap
+                .as_ref()
+                .and_then(|s| s.reasoning_effort.clone());
+            self.sync_effort_select(Some(&model), cur_effort.as_deref(), window, cx);
+            self.notify_toast(NotificationType::Success, Notice::ModelUpdated, window, cx);
+        } else {
+            if let Some(snap) = self.active_snap.clone() {
+                let kind = ProviderKind::parse(&snap.provider).unwrap_or(self.draft_provider);
+                self.sync_model_select(kind, snap.model.as_deref(), window, cx);
+                self.sync_effort_select(
+                    snap.model.as_deref(),
+                    snap.reasoning_effort.as_deref(),
+                    window,
+                    cx,
+                );
+            }
+            self.notify_toast(
+                NotificationType::Warning,
+                Notice::Reason(receipt.reason),
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn on_select_effort(
+        &mut self,
+        effort: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.selected_id.clone() else {
+            self.draft_effort = effort;
+            cx.notify();
+            return;
+        };
+        if self
+            .active_snap
+            .as_ref()
+            .and_then(|s| s.reasoning_effort.as_deref())
+            == effort.as_deref()
+        {
+            return;
+        }
+        let Some(core) = self.core.as_ref() else {
+            return;
+        };
+        let receipt = core.submit(Command::SetReasoningEffort {
+            command_id: command_id("effort"),
+            thread_id: id.clone(),
+            effort,
         });
         if receipt.accepted {
             self.active_snap = core.snapshot(&id);
             self.threads = core.list_threads();
+            self.notify_toast(NotificationType::Success, Notice::EffortUpdated, window, cx);
+        } else {
+            if let Some(snap) = self.active_snap.clone() {
+                self.sync_effort_select(
+                    snap.model.as_deref(),
+                    snap.reasoning_effort.as_deref(),
+                    window,
+                    cx,
+                );
+            }
             self.notify_toast(
-                NotificationType::Success,
-                self.lang.t().status_model_updated,
+                NotificationType::Warning,
+                Notice::Reason(receipt.reason),
                 window,
                 cx,
             );
-        } else {
-            let msg = self.lang.reason_text(receipt.reason.as_deref());
-            self.notify_toast(NotificationType::Warning, msg, window, cx);
         }
     }
 
@@ -858,8 +1494,12 @@ impl NiubiaShell {
             self.threads = core.list_threads();
             cx.notify();
         } else {
-            let msg = self.lang.reason_text(receipt.reason.as_deref());
-            self.notify_toast(NotificationType::Warning, msg, window, cx);
+            self.notify_toast(
+                NotificationType::Warning,
+                Notice::Reason(receipt.reason),
+                window,
+                cx,
+            );
         }
     }
 
@@ -895,8 +1535,12 @@ impl NiubiaShell {
             self.status_notice = None;
             cx.notify();
         } else {
-            let msg = self.lang.reason_text(receipt.reason.as_deref());
-            self.notify_toast(NotificationType::Warning, msg, window, cx);
+            self.notify_toast(
+                NotificationType::Warning,
+                Notice::Reason(receipt.reason),
+                window,
+                cx,
+            );
         }
     }
 
@@ -914,12 +1558,7 @@ impl NiubiaShell {
         };
         let message = self.commit_input.read(cx).value().trim().to_string();
         if message.is_empty() {
-            self.notify_toast(
-                NotificationType::Warning,
-                self.lang.t().status_commit_empty,
-                window,
-                cx,
-            );
+            self.notify_toast(NotificationType::Warning, Notice::CommitEmpty, window, cx);
             return;
         }
         let receipt = core.submit(Command::GitCommit {
@@ -931,15 +1570,14 @@ impl NiubiaShell {
             self.commit_input.update(cx, |state, cx| {
                 state.set_value("", window, cx);
             });
+            self.notify_toast(NotificationType::Info, Notice::CommitSent, window, cx);
+        } else {
             self.notify_toast(
-                NotificationType::Info,
-                self.lang.t().status_commit_sent,
+                NotificationType::Warning,
+                Notice::Reason(receipt.reason),
                 window,
                 cx,
             );
-        } else {
-            let msg = self.lang.reason_text(receipt.reason.as_deref());
-            self.notify_toast(NotificationType::Warning, msg, window, cx);
         }
     }
 
@@ -952,15 +1590,14 @@ impl NiubiaShell {
             thread_id: id,
         });
         if receipt.accepted {
+            self.notify_toast(NotificationType::Info, Notice::PushSent, window, cx);
+        } else {
             self.notify_toast(
-                NotificationType::Info,
-                self.lang.t().status_push_sent,
+                NotificationType::Warning,
+                Notice::Reason(receipt.reason),
                 window,
                 cx,
             );
-        } else {
-            let msg = self.lang.reason_text(receipt.reason.as_deref());
-            self.notify_toast(NotificationType::Warning, msg, window, cx);
         }
     }
 
@@ -971,7 +1608,7 @@ impl NiubiaShell {
         let Some(checkpoint_id) = snap.checkpoint_id else {
             self.notify_toast(
                 NotificationType::Warning,
-                self.lang.t().restore_unavailable,
+                Notice::RestoreUnavailable,
                 window,
                 cx,
             );
@@ -984,16 +1621,82 @@ impl NiubiaShell {
         });
         if receipt.accepted {
             self.active_snap = core.snapshot(&snap.id);
+            self.notify_toast(NotificationType::Info, Notice::RestoreSent, window, cx);
+        } else {
             self.notify_toast(
-                NotificationType::Info,
-                self.lang.t().status_restore_sent,
+                NotificationType::Warning,
+                Notice::Reason(receipt.reason),
                 window,
                 cx,
             );
-        } else {
-            let msg = self.lang.reason_text(receipt.reason.as_deref());
-            self.notify_toast(NotificationType::Warning, msg, window, cx);
         }
+    }
+
+    fn open_usage_view(&mut self, cx: &mut Context<Self>) {
+        self.usage_open = true;
+        self.settings_open = false;
+        self.diff_open = false;
+        if let Some(core) = self.core.as_ref() {
+            self.provider_usages = core.provider_usage_summaries_for(self.usage_period);
+            self.period_thread_usages = core.period_thread_usages(self.usage_period);
+            self.pricing_status = core.pricing_status();
+            if self.prefs.auto_probe_limits {
+                // Auto-probe providers with no cached windows or stale readings (>2m).
+                let now_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                for kind in PROVIDERS {
+                    let needs_probe = self.provider_usage_of(kind).is_some_and(|u| {
+                        u.rate_limits.is_empty()
+                            || u.limits_updated_at
+                                .is_none_or(|ts| now_secs.saturating_sub(ts) > 120)
+                    });
+                    if needs_probe && is_binary_available(&self.binaries, kind) {
+                        let _ = core.submit(Command::ProbeUsage {
+                            command_id: command_id("auto-probe"),
+                            provider: kind,
+                        });
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_usage_period(&mut self, period: UsagePeriod, cx: &mut Context<Self>) {
+        if self.usage_period == period {
+            return;
+        }
+        self.usage_period = period;
+        if let Some(core) = self.core.as_ref() {
+            core.set_kv("ui.usage_period", period.as_str());
+            self.provider_usages = core.provider_usage_summaries_for(period);
+            self.period_thread_usages = core.period_thread_usages(period);
+        }
+        cx.notify();
+    }
+
+    fn refresh_usage_limits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(core) = self.core.as_ref() {
+            core.refresh_pricing();
+            for kind in PROVIDERS {
+                if is_binary_available(&self.binaries, kind) {
+                    let _ = core.submit(Command::ProbeUsage {
+                        command_id: command_id("probe-usage"),
+                        provider: kind,
+                    });
+                }
+            }
+            self.provider_usages = core.provider_usage_summaries_for(self.usage_period);
+            self.period_thread_usages = core.period_thread_usages(self.usage_period);
+            self.pricing_status = core.pricing_status();
+        }
+        self.notify_toast(NotificationType::Info, Notice::LimitsRefreshed, window, cx);
+    }
+
+    fn provider_usage_of(&self, kind: ProviderKind) -> Option<&ProviderUsageSummary> {
+        self.provider_usages.iter().find(|u| u.provider == kind)
     }
 
     fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1011,27 +1714,43 @@ impl NiubiaShell {
             .unwrap_or(false);
         let active_branch = active.map(|s| branch_name(&s.id));
 
-        let center_tabs = active.map(|_| {
-            let chat_active = !self.diff_open;
-            let changes_active = self.diff_open;
+        let total_cost: f64 = self
+            .provider_usages
+            .iter()
+            .filter(|u| u.has_cost)
+            .map(|u| u.cost_usd)
+            .sum();
+        let any_estimated = self
+            .provider_usages
+            .iter()
+            .any(|u| u.has_cost && u.cost_estimated);
+        let peak_limit_pct = self
+            .provider_usages
+            .iter()
+            .filter_map(|u| u.max_limit_percent())
+            .reduce(f64::max);
+
+        let chat_active = !self.usage_open && !self.settings_open && !self.diff_open;
+        let changes_active =
+            !self.usage_open && !self.settings_open && self.diff_open && active.is_some();
+        let usage_active = self.usage_open && !self.settings_open;
+
+        let center_tabs = Some(
             h_flex()
                 .h_full()
                 .flex_shrink_0()
-                .items_stretch()
+                .items_center()
                 .gap_1()
                 .child(
                     h_flex()
                         .id("title-tab-chat")
-                        .h_full()
-                        .px_3p5()
+                        .relative()
+                        .h(px(28.))
+                        .px_3()
+                        .rounded(RADIUS_MD)
                         .items_center()
                         .cursor_pointer()
-                        .border_b_2()
-                        .border_color(if chat_active {
-                            p.accent_brand
-                        } else {
-                            p.canvas.opacity(0.)
-                        })
+                        .when(chat_active, |el| el.bg(p.surface_hover.opacity(0.65)))
                         .text_size(px(12.))
                         .font_medium()
                         .text_color(if chat_active {
@@ -1039,55 +1758,173 @@ impl NiubiaShell {
                         } else {
                             p.text_muted
                         })
-                        .hover(|s| s.text_color(p.text_primary))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.set_diff_open(false, window, cx);
-                        }))
-                        .child(t.tab_chat),
+                        .hover(|s| {
+                            s.bg(p.surface_hover.opacity(0.55))
+                                .text_color(p.text_primary)
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                this.usage_open = false;
+                                this.settings_open = false;
+                                this.set_diff_open(false, window, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(t.tab_chat)
+                        .when(chat_active, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .left_2p5()
+                                    .right_2p5()
+                                    .bottom(px(-6.))
+                                    .h(px(2.))
+                                    .rounded_full()
+                                    .bg(p.accent_brand),
+                            )
+                        }),
                 )
+                .when(active.is_some(), |el| {
+                    el.child(
+                        h_flex()
+                            .id("title-tab-changes")
+                            .relative()
+                            .h(px(28.))
+                            .px_3()
+                            .gap_1p5()
+                            .rounded(RADIUS_MD)
+                            .items_center()
+                            .cursor_pointer()
+                            .when(changes_active, |el| el.bg(p.surface_hover.opacity(0.65)))
+                            .text_size(px(12.))
+                            .font_medium()
+                            .text_color(if changes_active {
+                                p.text_primary
+                            } else {
+                                p.text_muted
+                            })
+                            .hover(|s| {
+                                s.bg(p.surface_hover.opacity(0.55))
+                                    .text_color(p.text_primary)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                    this.usage_open = false;
+                                    this.settings_open = false;
+                                    this.toggle_diff_drawer(window, cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(t.tab_changes)
+                            .when(self.diff_file_count > 0, |el| {
+                                el.child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded(RADIUS_SM)
+                                        .bg(p.accent_brand.opacity(0.14))
+                                        .font_family(mono.clone())
+                                        .text_size(px(10.))
+                                        .text_color(p.accent_brand)
+                                        .child(format!("{}", self.diff_file_count)),
+                                )
+                            })
+                            .when(changes_active, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .left_2p5()
+                                        .right_2p5()
+                                        .bottom(px(-6.))
+                                        .h(px(2.))
+                                        .rounded_full()
+                                        .bg(p.accent_brand),
+                                )
+                            }),
+                    )
+                })
                 .child(
                     h_flex()
-                        .id("title-tab-changes")
-                        .h_full()
-                        .px_3p5()
+                        .id("title-tab-usage")
+                        .relative()
+                        .h(px(28.))
+                        .px_3()
                         .gap_1p5()
+                        .rounded(RADIUS_MD)
                         .items_center()
                         .cursor_pointer()
-                        .border_b_2()
-                        .border_color(if changes_active {
-                            p.accent_brand
-                        } else {
-                            p.canvas.opacity(0.)
-                        })
+                        .when(usage_active, |el| el.bg(p.surface_hover.opacity(0.65)))
                         .text_size(px(12.))
                         .font_medium()
-                        .text_color(if changes_active {
+                        .text_color(if usage_active {
                             p.text_primary
                         } else {
                             p.text_muted
                         })
-                        .hover(|s| s.text_color(p.text_primary))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_diff_drawer(window, cx);
-                        }))
-                        .child(t.tab_changes)
-                        .when(self.diff_file_count > 0, |el| {
+                        .hover(|s| {
+                            s.bg(p.surface_hover.opacity(0.55))
+                                .text_color(p.text_primary)
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                this.open_usage_view(cx);
+                            }),
+                        )
+                        .child(t.tab_usage)
+                        .when(total_cost > 0.0 || peak_limit_pct.is_some(), |el| {
+                            let badge = if total_cost > 0.0 {
+                                format_usd(total_cost, any_estimated)
+                            } else {
+                                format!("{}%", peak_limit_pct.unwrap_or(0.0).round() as u64)
+                            };
+                            let badge_color = peak_limit_pct
+                                .filter(|&v| v >= 85.0)
+                                .map(|_| p.danger)
+                                .unwrap_or(p.text_muted);
                             el.child(
                                 div()
                                     .px_1p5()
-                                    .py(px(0.5))
-                                    .bg(p.accent_brand.opacity(0.14))
+                                    .py(px(1.))
+                                    .rounded(RADIUS_SM)
+                                    .bg(p.surface)
+                                    .border_1()
+                                    .border_color(p.border_subtle)
                                     .font_family(mono.clone())
                                     .text_size(px(10.))
-                                    .text_color(p.accent_brand)
-                                    .child(format!("{}", self.diff_file_count)),
+                                    .text_color(if usage_active {
+                                        p.accent_brand
+                                    } else {
+                                        badge_color
+                                    })
+                                    .child(badge),
+                            )
+                        })
+                        .when(usage_active, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .left_2p5()
+                                    .right_2p5()
+                                    .bottom(px(-6.))
+                                    .h(px(2.))
+                                    .rounded_full()
+                                    .bg(p.accent_brand),
                             )
                         }),
-                )
-        });
+                ),
+        );
 
         TitleBar::new()
-            .h(px(38.))
+            .h(px(40.))
             .bg(p.sidebar)
             .border_b_1()
             .border_color(p.border_subtle)
@@ -1106,18 +1943,25 @@ impl NiubiaShell {
                             .items_center()
                             .gap_2()
                             .child(
-                                SidebarToggleButton::new()
-                                    .collapsed(!self.sidebar_open)
-                                    .accessibility_label(t.toggle_sidebar)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.sidebar_open = !this.sidebar_open;
-                                        cx.notify();
-                                    })),
+                                div()
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        SidebarToggleButton::new()
+                                            .collapsed(!self.sidebar_open)
+                                            .accessibility_label(t.toggle_sidebar)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.sidebar_open = !this.sidebar_open;
+                                                cx.notify();
+                                            })),
+                                    ),
                             )
                             .child(
                                 h_flex()
                                     .items_center()
-                                    .gap_1p5()
+                                    .gap_2()
                                     .child(
                                         div()
                                             .flex()
@@ -1131,11 +1975,12 @@ impl NiubiaShell {
                                                 ))
                                                 .build(window, cx)
                                             })
-                                            .size(px(18.))
+                                            .size(px(20.))
+                                            .rounded(RADIUS_SM)
                                             .bg(p.surface)
                                             .border_1()
-                                            .border_color(p.accent_brand.opacity(0.42))
-                                            .child(crate::workspace_mark::brand_mark(p, 16.)),
+                                            .border_color(p.accent_brand.opacity(0.45))
+                                            .child(crate::workspace_mark::brand_mark(p, 14.)),
                                     )
                                     .child(
                                         div()
@@ -1160,23 +2005,28 @@ impl NiubiaShell {
                             .flex_shrink_0()
                             .items_center()
                             .gap_1()
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            })
                             .when_some(
                                 active_branch.filter(|_| show_branch_chip),
                                 |this, branch| {
                                     this.child(
                                         h_flex()
-                                            .h(px(22.))
+                                            .h(px(24.))
                                             .px_2()
                                             .gap_1()
                                             .mr_0p5()
+                                            .rounded(RADIUS_SM)
                                             .items_center()
-                                            .bg(p.accent_brand.opacity(0.08))
+                                            .bg(p.accent_brand.opacity(0.09))
                                             .border_1()
-                                            .border_color(p.accent_brand.opacity(0.24))
+                                            .border_color(p.accent_brand.opacity(0.26))
                                             .font_family(mono.clone())
                                             .text_size(px(10.5))
                                             .text_color(p.accent_brand)
-                                            .child(Icon::new(AssetIcon::GitBranch).size(px(10.)))
+                                            .child(Icon::new(AssetIcon::GitBranch).size(px(11.)))
                                             .child(branch),
                                     )
                                 },
@@ -1186,7 +2036,7 @@ impl NiubiaShell {
                                     Button::new("title-restore")
                                         .ghost()
                                         .xsmall()
-                                        .h(px(24.))
+                                        .h(px(26.))
                                         .px_2()
                                         .disabled(!can_restore)
                                         .icon(AssetIcon::RotateCcw)
@@ -1205,10 +2055,11 @@ impl NiubiaShell {
                                 Button::new("lang-toggle")
                                     .ghost()
                                     .xsmall()
-                                    .h(px(24.))
-                                    .px_1p5()
+                                    .h(px(26.))
+                                    .px_2()
                                     .icon(AssetIcon::Languages)
                                     .label(self.lang.toggle_label())
+                                    .tooltip(t.switch_lang_tooltip)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.toggle_lang(window, cx);
                                     })),
@@ -1217,8 +2068,8 @@ impl NiubiaShell {
                                 Button::new("theme-toggle")
                                     .ghost()
                                     .xsmall()
-                                    .h(px(24.))
-                                    .w(px(24.))
+                                    .h(px(26.))
+                                    .w(px(26.))
                                     .icon(if self.dark_mode {
                                         AssetIcon::Sun
                                     } else {
@@ -1233,7 +2084,23 @@ impl NiubiaShell {
                                         this.toggle_theme(window, cx);
                                     })),
                             )
-                            .child(div().w(px(1.)).h(px(12.)).mx_1().bg(p.border_subtle)),
+                            .child(
+                                Button::new("settings-toggle")
+                                    .ghost()
+                                    .xsmall()
+                                    .h(px(26.))
+                                    .w(px(26.))
+                                    .icon(AssetIcon::Settings)
+                                    .tooltip(t.settings_tooltip)
+                                    .when(self.settings_open, |el| {
+                                        el.bg(p.accent_brand.opacity(0.16))
+                                            .text_color(p.accent_brand)
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_settings_view(window, cx);
+                                    })),
+                            )
+                            .child(div().w(px(1.)).h(px(14.)).mx_1().bg(p.border_subtle)),
                     ),
             )
     }
@@ -1285,15 +2152,16 @@ impl NiubiaShell {
                     .child(
                         h_flex()
                             .id("sidebar-new-thread")
-                            .h(px(28.))
+                            .h(px(30.))
                             .px_2p5()
+                            .rounded(RADIUS_MD)
                             .items_center()
                             .justify_between()
-                            .bg(p.surface_hover.opacity(0.75))
-                            .border_t_1()
-                            .border_color(p.top_highlight)
+                            .bg(p.surface)
+                            .border_1()
+                            .border_color(p.border_subtle)
                             .cursor_pointer()
-                            .hover(|s| s.bg(p.surface_hover))
+                            .hover(|s| s.bg(p.surface_hover).border_color(p.border_strong))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_new_thread_screen(window, cx);
                             }))
@@ -1303,7 +2171,7 @@ impl NiubiaShell {
                                     .gap_2()
                                     .child(
                                         Icon::new(AssetIcon::Plus)
-                                            .size(px(12.))
+                                            .size(px(12.5))
                                             .text_color(p.accent_brand),
                                     )
                                     .child(
@@ -1316,8 +2184,14 @@ impl NiubiaShell {
                             )
                             .child(
                                 div()
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded(RADIUS_XS)
+                                    .bg(p.surface_recessed)
+                                    .border_1()
+                                    .border_color(p.border_subtle)
                                     .font_family(mono.clone())
-                                    .text_size(px(10.))
+                                    .text_size(px(9.5))
                                     .text_color(p.text_muted)
                                     .child("Ctrl+N"),
                             ),
@@ -1325,13 +2199,14 @@ impl NiubiaShell {
                     .child(
                         h_flex()
                             .id("sidebar-workspace-row")
-                            .h(px(26.))
+                            .h(px(28.))
                             .px_2p5()
+                            .rounded(RADIUS_MD)
                             .items_center()
                             .justify_between()
                             .gap_2()
                             .cursor_pointer()
-                            .hover(|s| s.bg(p.surface_hover.opacity(0.6)))
+                            .hover(|s| s.bg(p.surface_hover.opacity(0.65)))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.browse_workspace(window, cx);
                             }))
@@ -1342,7 +2217,7 @@ impl NiubiaShell {
                                     .min_w_0()
                                     .child(
                                         Icon::new(AssetIcon::FolderGit)
-                                            .size(px(12.5))
+                                            .size(px(13.))
                                             .flex_shrink_0()
                                             .text_color(if self.workspace_is_git {
                                                 p.text_muted
@@ -1437,10 +2312,11 @@ impl NiubiaShell {
                                     .w_full()
                                     .px_2p5()
                                     .py_2()
+                                    .rounded(RADIUS_MD)
                                     .cursor_pointer()
                                     .when(is_selected, |this| this.bg(p.surface_hover))
                                     .when(!is_selected, |this| {
-                                        this.hover(|s| s.bg(p.surface_hover.opacity(0.5)))
+                                        this.hover(|s| s.bg(p.surface_hover.opacity(0.55)))
                                     })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.select_thread(thread_id.clone(), window, cx);
@@ -1449,16 +2325,18 @@ impl NiubiaShell {
                                         this.child(
                                             div()
                                                 .absolute()
-                                                .left_0()
-                                                .top_0()
-                                                .bottom_0()
-                                                .w(px(2.))
+                                                .left(px(3.))
+                                                .top(px(7.))
+                                                .bottom(px(7.))
+                                                .w(px(2.5))
+                                                .rounded_full()
                                                 .bg(p.accent_brand),
                                         )
                                     })
                                     .child(
                                         v_flex()
                                             .w_full()
+                                            .pl_1()
                                             .gap(px(3.))
                                             .child(
                                                 div()
@@ -1484,7 +2362,8 @@ impl NiubiaShell {
                                                             .min_w_0()
                                                             .child(
                                                                 div()
-                                                                    .size(px(5.))
+                                                                    .size(px(5.5))
+                                                                    .rounded_full()
                                                                     .flex_shrink_0()
                                                                     .bg(dot_color),
                                                             )
@@ -1542,11 +2421,6 @@ impl NiubiaShell {
                                 .children(PROVIDERS.into_iter().map(|kind| {
                                     let available = is_binary_available(&self.binaries, kind);
                                     let selected = active_provider == kind;
-                                    let dot = if available {
-                                        provider_accent(kind, p.is_dark)
-                                    } else {
-                                        p.text_muted.opacity(0.35)
-                                    };
                                     h_flex()
                                         .id(SharedString::from(format!(
                                             "agent-dock-{}",
@@ -1554,15 +2428,16 @@ impl NiubiaShell {
                                         )))
                                         .relative()
                                         .w_full()
-                                        .h(px(23.))
+                                        .h(px(25.))
                                         .px_2p5()
+                                        .rounded(RADIUS_MD)
                                         .items_center()
                                         .justify_between()
                                         .gap_2()
                                         .cursor_pointer()
                                         .when(selected, |el| el.bg(p.surface_hover.opacity(0.85)))
                                         .when(!selected, |el| {
-                                            el.hover(|s| s.bg(p.surface_hover.opacity(0.45)))
+                                            el.hover(|s| s.bg(p.surface_hover.opacity(0.5)))
                                         })
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.on_select_provider(kind, window, cx);
@@ -1571,19 +2446,26 @@ impl NiubiaShell {
                                             el.child(
                                                 div()
                                                     .absolute()
-                                                    .left_0()
-                                                    .top_0()
-                                                    .bottom_0()
-                                                    .w(px(2.))
+                                                    .left(px(3.))
+                                                    .top(px(5.))
+                                                    .bottom(px(5.))
+                                                    .w(px(2.5))
+                                                    .rounded_full()
                                                     .bg(p.accent_brand),
                                             )
                                         })
                                         .child(
                                             h_flex()
                                                 .items_center()
+                                                .pl_1()
                                                 .gap_2()
                                                 .min_w_0()
-                                                .child(div().size(px(5.)).flex_shrink_0().bg(dot))
+                                                .child(provider_icon(
+                                                    kind,
+                                                    px(13.5),
+                                                    p.is_dark,
+                                                    available,
+                                                ))
                                                 .child(
                                                     div()
                                                         .text_size(px(11.5))
@@ -1611,12 +2493,47 @@ impl NiubiaShell {
                                                     .child(t.missing_short),
                                             )
                                         })
-                                        .when(available && selected, |el| {
+                                        .when(available, |el| {
+                                            let summary = self.provider_usage_of(kind);
+                                            let metric = summary.and_then(|u| {
+                                                if let Some(pct) = u.max_limit_percent() {
+                                                    if u.total_tokens > 0 {
+                                                        Some(format!(
+                                                            "{} · {}%",
+                                                            format_tokens(u.total_tokens),
+                                                            pct.round() as u64
+                                                        ))
+                                                    } else {
+                                                        Some(format!("{}%", pct.round() as u64))
+                                                    }
+                                                } else if u.total_tokens > 0 {
+                                                    Some(format_tokens(u.total_tokens))
+                                                } else {
+                                                    None
+                                                }
+                                            });
                                             el.child(
-                                                Icon::new(AssetIcon::Check)
-                                                    .size(px(11.))
+                                                h_flex()
                                                     .flex_shrink_0()
-                                                    .text_color(p.accent_brand),
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .when_some(metric, |row, label| {
+                                                        row.child(
+                                                            div()
+                                                                .font_family(mono.clone())
+                                                                .text_size(px(10.))
+                                                                .text_color(p.text_muted)
+                                                                .child(label),
+                                                        )
+                                                    })
+                                                    .when(selected, |row| {
+                                                        row.child(
+                                                            Icon::new(AssetIcon::Check)
+                                                                .size(px(11.))
+                                                                .flex_shrink_0()
+                                                                .text_color(p.accent_brand),
+                                                        )
+                                                    }),
                                             )
                                         })
                                 })),
@@ -1646,7 +2563,7 @@ impl NiubiaShell {
                                         this.agents_expanded = !this.agents_expanded;
                                         cx.notify();
                                     }))
-                                    .child(div().size(px(5.)).flex_shrink_0().bg(
+                                    .child(div().size(px(6.)).rounded_full().flex_shrink_0().bg(
                                         if ready_count > 0 {
                                             p.success
                                         } else {
@@ -1668,21 +2585,45 @@ impl NiubiaShell {
                                     )
                                     .child(
                                         Icon::new(AssetIcon::ChevronsUpDown)
-                                            .size(px(10.5))
-                                            .text_color(p.text_muted.opacity(0.7)),
+                                            .size(px(11.))
+                                            .text_color(p.text_muted.opacity(0.75)),
                                     ),
                             )
                             .child(
-                                Button::new("rescan-path")
-                                    .ghost()
-                                    .xsmall()
-                                    .h(px(20.))
-                                    .w(px(20.))
-                                    .icon(AssetIcon::RefreshCw)
-                                    .tooltip(t.rescan_path)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.rescan_binaries(window, cx);
-                                    })),
+                                h_flex()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .child(
+                                        Button::new("rescan-path")
+                                            .ghost()
+                                            .xsmall()
+                                            .h(px(22.))
+                                            .w(px(22.))
+                                            .icon(AssetIcon::RefreshCw)
+                                            .tooltip(t.rescan_path)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.rescan_binaries(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("sidebar-settings")
+                                            .ghost()
+                                            .xsmall()
+                                            .h(px(22.))
+                                            .w(px(22.))
+                                            .icon(AssetIcon::Settings)
+                                            .tooltip(t.settings_tooltip)
+                                            .when(self.settings_open, |el| {
+                                                el.text_color(p.accent_brand)
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_settings_view(
+                                                    Some(SettingsSection::Agents),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
                             ),
                     ),
             )
@@ -1727,7 +2668,7 @@ impl NiubiaShell {
                     .child(
                         v_flex()
                             .w_full()
-                            .max_w(px(680.))
+                            .max_w(px(740.))
                             .mx_auto()
                             .my_auto()
                             .flex_shrink_0()
@@ -1749,17 +2690,24 @@ impl NiubiaShell {
                                                 h_flex()
                                                     .id("welcome-repository")
                                                     .gap_1p5()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .ml(px(-8.))
+                                                    .rounded(RADIUS_SM)
                                                     .items_center()
                                                     .min_w_0()
                                                     .cursor_pointer()
                                                     .text_color(p.text_muted)
-                                                    .hover(|el| el.text_color(p.accent_brand))
+                                                    .hover(|el| {
+                                                        el.bg(p.surface_hover.opacity(0.7))
+                                                            .text_color(p.accent_brand)
+                                                    })
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         this.browse_workspace(window, cx)
                                                     }))
                                                     .child(
                                                         Icon::new(AssetIcon::FolderGit)
-                                                            .size(px(12.5))
+                                                            .size(px(13.))
                                                             .flex_shrink_0(),
                                                     )
                                                     .child(
@@ -1806,9 +2754,14 @@ impl NiubiaShell {
                                                                                 .child("→"),
                                                                         )
                                                                     })
-                                                                    .child(div().size(px(4.)).bg(
-                                                                        p.accent_brand.opacity(0.8),
-                                                                    ))
+                                                                    .child(
+                                                                        div()
+                                                                            .size(px(4.5))
+                                                                            .rounded_full()
+                                                                            .bg(p
+                                                                                .accent_brand
+                                                                                .opacity(0.82)),
+                                                                    )
                                                                     .child(step)
                                                             }),
                                                     ),
@@ -1855,14 +2808,19 @@ impl NiubiaShell {
                                         div()
                                             .flex_shrink_0()
                                             .text_color(p.text_muted.opacity(0.85))
-                                            .child(t.keyboard_hint),
+                                            .child(match self.prefs.send_shortcut {
+                                                SendShortcut::Enter => t.keyboard_hint,
+                                                SendShortcut::CtrlEnter => {
+                                                    t.keyboard_hint_ctrl_enter
+                                                }
+                                            }),
                                     ),
                             ),
                     ),
             )
     }
 
-    fn render_top_glow(&self, p: Palette) -> impl IntoElement {
+    pub(crate) fn render_top_glow(&self, p: Palette) -> impl IntoElement {
         let top_alpha = if p.is_dark { 0.045 } else { 0.035 };
         div()
             .absolute()
@@ -1920,10 +2878,18 @@ impl NiubiaShell {
         let p = self.palette();
         let mono = cx.theme().mono_font_family.clone();
         let branch = branch_name(&snap.id);
-        let header_meta = match snap.model.as_deref() {
+        let mut header_meta = match snap.model.as_deref() {
             Some(m) if !m.is_empty() => format!("{} · {}", provider_display_name(kind), m),
             _ => provider_display_name(kind).to_string(),
         };
+        if let Some(eff) = snap
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            header_meta.push_str(&format!(" · {}", self.lang.effort_level_short(eff)));
+        }
         let show_activity_card =
             !snap.messages.is_empty() && (snap.worktree.is_some() || !self.diff_files.is_empty());
 
@@ -1952,7 +2918,7 @@ impl NiubiaShell {
                             .max_w(px(720.))
                             .mx_auto()
                             .pb_4()
-                            .gap_4()
+                            .gap_5()
                             .child(
                                 h_flex()
                                     .w_full()
@@ -1990,7 +2956,7 @@ impl NiubiaShell {
                                                 .child(
                                                     div()
                                                         .text_color(p.accent_brand)
-                                                        .child("CKPT"),
+                                                        .child(t.checkpoint_badge),
                                                 )
                                             }),
                                     ),
@@ -2004,6 +2970,7 @@ impl NiubiaShell {
                                 this.child(
                                     Empty::new()
                                         .mt_8()
+                                        .rounded(RADIUS_LG)
                                         .border_1()
                                         .border_color(p.border_subtle)
                                         .bg(p.surface_recessed)
@@ -2029,7 +2996,10 @@ impl NiubiaShell {
                                             h_flex()
                                                 .px_2p5()
                                                 .py_1()
+                                                .rounded(RADIUS_SM)
                                                 .bg(p.surface)
+                                                .border_1()
+                                                .border_color(p.border_subtle)
                                                 .font_family(mono.clone())
                                                 .text_size(px(11.))
                                                 .text_color(p.text_muted)
@@ -2050,11 +3020,12 @@ impl NiubiaShell {
                                                     .max_w(relative(0.86))
                                                     .px_3p5()
                                                     .py_2p5()
+                                                    .rounded(RADIUS_LG)
                                                     .bg(p.user_bubble)
-                                                    .border_t_1()
-                                                    .border_color(p.top_highlight)
+                                                    .border_1()
+                                                    .border_color(p.border_subtle)
                                                     .text_size(px(13.))
-                                                    .line_height(px(20.))
+                                                    .line_height(px(21.))
                                                     .text_color(p.text_primary)
                                                     .child(body.clone()),
                                             )
@@ -2097,14 +3068,18 @@ impl NiubiaShell {
                                                                     .flex()
                                                                     .items_center()
                                                                     .justify_center()
-                                                                    .size(px(18.))
-                                                                    .bg(accent.opacity(0.13))
-                                                                    .font_family(mono.clone())
-                                                                    .text_size(px(9.5))
-                                                                    .font_semibold()
-                                                                    .text_color(accent)
-                                                                    .child(provider_short_badge(
+                                                                    .size(px(22.))
+                                                                    .rounded(RADIUS_MD)
+                                                                    .bg(accent.opacity(0.12))
+                                                                    .border_1()
+                                                                    .border_color(
+                                                                        accent.opacity(0.24),
+                                                                    )
+                                                                    .child(provider_icon(
                                                                         kind,
+                                                                        px(13.5),
+                                                                        p.is_dark,
+                                                                        true,
                                                                     )),
                                                             )
                                                             .child(
@@ -2163,10 +3138,12 @@ impl NiubiaShell {
                                 this.child(
                                     v_flex()
                                         .w_full()
+                                        .rounded(RADIUS_LG)
+                                        .overflow_hidden()
                                         .bg(p.surface_recessed)
                                         .border_1()
                                         .border_color(p.border_subtle)
-                                        .border_t_1()
+                                        .shadow(p.card_shadow())
                                         .child(
                                             h_flex()
                                                 .px_3()
@@ -2350,9 +3327,10 @@ impl NiubiaShell {
                                         .gap_2()
                                         .px_3()
                                         .py_2()
+                                        .rounded(RADIUS_MD)
                                         .bg(p.surface)
-                                        .border_t_1()
-                                        .border_color(p.top_highlight)
+                                        .border_1()
+                                        .border_color(p.border_subtle)
                                         .child(
                                             ProgressCircle::new("working-progress")
                                                 .loading(true)
@@ -2371,10 +3349,11 @@ impl NiubiaShell {
                                 this.child(Alert::error("thread-error", err))
                             })
                             .when_some(snap.restore_result.clone(), |this, result| {
+                                let text = self.lang.restore_result_text(&result);
                                 let alert = if result == "restored" {
-                                    Alert::success("restore-res", result)
+                                    Alert::success("restore-res", text)
                                 } else {
-                                    Alert::warning("restore-res", result)
+                                    Alert::warning("restore-res", text)
                                 };
                                 this.child(alert)
                             }),
@@ -2404,9 +3383,10 @@ impl NiubiaShell {
                 h_flex()
                     .relative()
                     .w_full()
-                    .pl_3p5()
-                    .pr_2p5()
-                    .py_2()
+                    .pl_4()
+                    .pr_3()
+                    .py_2p5()
+                    .rounded(RADIUS_LG)
                     .items_center()
                     .justify_between()
                     .gap_3()
@@ -2420,15 +3400,16 @@ impl NiubiaShell {
                         linear_color_stop(p.surface, 1.),
                     ))
                     .border_1()
-                    .border_color(p.border_subtle)
-                    .border_t_1()
+                    .border_color(p.accent_brand.opacity(0.32))
+                    .shadow(p.card_shadow())
                     .child(
                         div()
                             .absolute()
-                            .left_0()
-                            .top_0()
-                            .bottom_0()
-                            .w(px(2.))
+                            .left(px(4.))
+                            .top(px(7.))
+                            .bottom(px(7.))
+                            .w(px(2.5))
+                            .rounded_full()
                             .bg(p.accent_brand),
                     )
                     .child(
@@ -2438,13 +3419,13 @@ impl NiubiaShell {
                             .min_w_0()
                             .child(
                                 Icon::new(AssetIcon::ShieldAlert)
-                                    .size(px(14.))
+                                    .size(px(15.))
                                     .flex_shrink_0()
                                     .text_color(p.accent_brand),
                             )
                             .child(
                                 v_flex()
-                                    .gap(px(1.))
+                                    .gap(px(1.5))
                                     .min_w_0()
                                     .child(
                                         h_flex()
@@ -2460,8 +3441,11 @@ impl NiubiaShell {
                                             .child(
                                                 div()
                                                     .px_1p5()
-                                                    .py(px(0.5))
+                                                    .py(px(1.))
+                                                    .rounded(RADIUS_SM)
                                                     .bg(p.accent_brand.opacity(0.14))
+                                                    .border_1()
+                                                    .border_color(p.accent_brand.opacity(0.28))
                                                     .font_family(mono)
                                                     .text_size(px(10.5))
                                                     .text_color(p.accent_brand)
@@ -2480,8 +3464,8 @@ impl NiubiaShell {
                         Button::new("approval-allow")
                             .primary()
                             .xsmall()
-                            .h(px(25.))
-                            .px_2p5()
+                            .h(px(26.))
+                            .px_3()
                             .icon(AssetIcon::Check)
                             .label(t.allow)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -2514,31 +3498,30 @@ impl NiubiaShell {
         let can_create = self.core.is_some()
             && self.workspace_is_git
             && is_binary_available(&self.binaries, kind);
-        let model_value = self.model_input.read(cx).value();
-        let model = model_value.trim();
-        let dirty = thread.is_some_and(|s| !model.is_empty() && s.model.as_deref() != Some(model));
 
         v_flex()
             .w_full()
             .min_w_0()
             .flex_shrink_0()
-            .when(!welcome, |el| el.max_w(px(720.)).mx_auto().px_5().pb_3p5())
+            .when(!welcome, |el| el.max_w(px(740.)).mx_auto().px_5().pb_3p5())
             .child(
                 v_flex()
                     .w_full()
+                    .rounded(RADIUS_COMPOSER)
+                    .overflow_hidden()
                     .bg(p.surface)
                     .border_1()
                     .border_color(if focused {
-                        p.accent_brand.opacity(0.65)
+                        p.accent_brand.opacity(0.68)
                     } else {
-                        p.border_subtle
+                        p.border_strong
                     })
                     .shadow(p.composer_shadow())
                     .child(
                         div()
-                            .px_3()
-                            .when(welcome, |el| el.pt_2p5().pb_2())
-                            .when(!welcome, |el| el.pt_2().pb_1())
+                            .px_3p5()
+                            .when(welcome, |el| el.pt_3().pb_2())
+                            .when(!welcome, |el| el.pt_2p5().pb_1p5())
                             .child(
                                 Textarea::new(&self.composer_input)
                                     .appearance(false)
@@ -2554,61 +3537,94 @@ impl NiubiaShell {
                             .justify_between()
                             .gap_2()
                             .flex_wrap()
+                            .bg(p.surface_recessed.opacity(0.32))
                             .border_t_1()
                             .border_color(p.border_subtle)
-                            .px_2()
-                            .py_1p5()
+                            .px_2p5()
+                            .py_2()
                             .child(
                                 h_flex()
                                     .items_center()
                                     .gap_1()
                                     .flex_wrap()
                                     .child(
-                                        div().w(px(116.)).bg(p.surface_recessed).child(
-                                            Select::new(&self.provider_select)
-                                                .id("composer-provider")
-                                                .with_size(Size::Size(px(15.)))
-                                                .menu_width(px(168.))
-                                                .icon(Icon::new(AssetIcon::ChevronDown))
-                                                .h(px(28.))
-                                                .appearance(false),
-                                        ),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .h(px(28.))
-                                            .items_center()
+                                        div()
+                                            .w(px(116.))
+                                            .rounded(RADIUS_MD)
+                                            .overflow_hidden()
                                             .bg(p.surface_recessed)
+                                            .border_1()
+                                            .border_color(p.border_subtle)
+                                            .hover(|s| {
+                                                s.bg(p.surface_hover.opacity(0.9))
+                                                    .border_color(p.border_strong)
+                                            })
                                             .child(
-                                                Input::new(&self.model_input)
-                                                    .id("composer-model")
+                                                Select::new(&self.provider_select)
+                                                    .id("composer-provider")
                                                     .with_size(Size::Size(px(15.)))
+                                                    .menu_width(px(184.))
+                                                    .icon(Icon::new(AssetIcon::ChevronDown))
                                                     .h(px(28.))
-                                                    .appearance(false)
-                                                    .bordered(false)
-                                                    .w(px(148.)),
+                                                    .appearance(false),
                                             ),
                                     )
-                                    .when(dirty, |el| {
+                                    .child(
+                                        div()
+                                            .w(px(164.))
+                                            .rounded(RADIUS_MD)
+                                            .overflow_hidden()
+                                            .bg(p.surface_recessed)
+                                            .border_1()
+                                            .border_color(p.border_subtle)
+                                            .hover(|s| {
+                                                s.bg(p.surface_hover.opacity(0.9))
+                                                    .border_color(p.border_strong)
+                                            })
+                                            .child(
+                                                Select::new(&self.model_select)
+                                                    .id("composer-model")
+                                                    .with_size(Size::Size(px(15.)))
+                                                    .menu_width(px(292.))
+                                                    .placeholder(t.model_placeholder)
+                                                    .search_placeholder(t.model_search_placeholder)
+                                                    .highlight_matches(true)
+                                                    .icon(Icon::new(AssetIcon::ChevronDown))
+                                                    .h(px(28.))
+                                                    .appearance(false),
+                                            ),
+                                    )
+                                    .when(!self.effort_levels.is_empty(), |el| {
                                         el.child(
-                                            Button::new("apply-model")
-                                                .ghost()
-                                                .small()
-                                                .h(px(28.))
-                                                .w(px(28.))
-                                                .icon(AssetIcon::Check)
-                                                .tooltip(t.apply_model)
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.apply_model(window, cx)
-                                                })),
+                                            div()
+                                                .w(px(136.))
+                                                .rounded(RADIUS_MD)
+                                                .overflow_hidden()
+                                                .bg(p.surface_recessed)
+                                                .border_1()
+                                                .border_color(p.border_subtle)
+                                                .hover(|s| {
+                                                    s.bg(p.surface_hover.opacity(0.9))
+                                                        .border_color(p.border_strong)
+                                                })
+                                                .child(
+                                                    Select::new(&self.effort_select)
+                                                        .id("composer-effort")
+                                                        .with_size(Size::Size(px(15.)))
+                                                        .menu_width(px(188.))
+                                                        .icon(Icon::new(AssetIcon::ChevronDown))
+                                                        .h(px(28.))
+                                                        .appearance(false),
+                                                ),
                                         )
                                     })
                                     .child(
                                         Button::new("full-access")
                                             .ghost()
                                             .small()
-                                            .h(px(28.))
+                                            .h(px(30.))
                                             .px_2()
+                                            .border_1()
                                             .icon(if full_access {
                                                 AssetIcon::Zap
                                             } else {
@@ -2626,9 +3642,13 @@ impl NiubiaShell {
                                             })
                                             .when(full_access, |el| {
                                                 el.bg(p.accent_brand.opacity(0.13))
+                                                    .border_color(p.accent_brand.opacity(0.36))
                                                     .text_color(p.accent_brand)
                                             })
-                                            .when(!full_access, |el| el.bg(p.surface_recessed))
+                                            .when(!full_access, |el| {
+                                                el.bg(p.surface_recessed)
+                                                    .border_color(p.border_subtle)
+                                            })
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.toggle_full_access(!full_access, window, cx)
                                             })),
@@ -2644,8 +3664,8 @@ impl NiubiaShell {
                                             Button::new("blank")
                                                 .secondary()
                                                 .small()
-                                                .h(px(28.))
-                                                .px_2p5()
+                                                .h(px(30.))
+                                                .px_3()
                                                 .label(t.create_empty_thread)
                                                 .disabled(!can_create)
                                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -2657,8 +3677,8 @@ impl NiubiaShell {
                                         Button::new("stop")
                                             .danger()
                                             .small()
-                                            .h(px(28.))
-                                            .px_2p5()
+                                            .h(px(30.))
+                                            .px_3()
                                             .icon(AssetIcon::Square)
                                             .label(t.stop)
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -2668,8 +3688,8 @@ impl NiubiaShell {
                                         Button::new("send")
                                             .primary()
                                             .small()
-                                            .h(px(28.))
-                                            .px_2p5()
+                                            .h(px(30.))
+                                            .px_3()
                                             .icon(AssetIcon::ArrowUp)
                                             .label(t.send)
                                             .disabled(welcome && !can_create)
@@ -2812,15 +3832,25 @@ impl NiubiaShell {
                             .child(
                                 h_flex()
                                     .items_center()
-                                    .gap_2()
-                                    .px_1()
+                                    .gap_0p5()
+                                    .p(px(2.))
+                                    .rounded(RADIUS_MD)
+                                    .bg(p.surface_recessed)
+                                    .border_1()
+                                    .border_color(p.border_subtle)
                                     .child(
                                         div()
                                             .id("diff-mode-unified")
+                                            .px_2()
+                                            .py(px(2.))
+                                            .rounded(RADIUS_SM)
                                             .cursor_pointer()
                                             .text_size(px(11.))
+                                            .line_height(px(14.))
                                             .when(is_unified, |el| {
-                                                el.font_medium().text_color(p.text_primary)
+                                                el.bg(p.surface)
+                                                    .font_medium()
+                                                    .text_color(p.text_primary)
                                             })
                                             .when(!is_unified, |el| {
                                                 el.text_color(p.text_muted)
@@ -2834,10 +3864,16 @@ impl NiubiaShell {
                                     .child(
                                         div()
                                             .id("diff-mode-split")
+                                            .px_2()
+                                            .py(px(2.))
+                                            .rounded(RADIUS_SM)
                                             .cursor_pointer()
                                             .text_size(px(11.))
+                                            .line_height(px(14.))
                                             .when(!is_unified, |el| {
-                                                el.font_medium().text_color(p.text_primary)
+                                                el.bg(p.surface)
+                                                    .font_medium()
+                                                    .text_color(p.text_primary)
                                             })
                                             .when(is_unified, |el| {
                                                 el.text_color(p.text_muted)
@@ -2853,8 +3889,8 @@ impl NiubiaShell {
                                 Button::new("diff-refresh")
                                     .ghost()
                                     .xsmall()
-                                    .h(px(22.))
-                                    .w(px(22.))
+                                    .h(px(24.))
+                                    .w(px(24.))
                                     .icon(AssetIcon::RefreshCw)
                                     .tooltip(t.refresh_diff)
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -2865,9 +3901,10 @@ impl NiubiaShell {
                                 Button::new("diff-close")
                                     .ghost()
                                     .xsmall()
-                                    .h(px(22.))
-                                    .w(px(22.))
+                                    .h(px(24.))
+                                    .w(px(24.))
                                     .icon(AssetIcon::X)
+                                    .tooltip(t.close)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.diff_open = false;
                                         cx.notify();
@@ -2932,13 +3969,14 @@ impl NiubiaShell {
                             .child(
                                 div()
                                     .p_2p5()
+                                    .rounded(RADIUS_MD)
                                     .bg(p.surface)
                                     .border_1()
                                     .border_color(p.border_subtle)
                                     .font_family(mono.clone())
                                     .text_size(px(11.5))
                                     .text_color(p.text_secondary)
-                                    .child(note.clone()),
+                                    .child(self.lang.git_note_text(note)),
                             )
                             .into_any_element()
                     } else {
@@ -2974,12 +4012,14 @@ impl NiubiaShell {
                     .child(
                         div()
                             .w_full()
+                            .rounded(RADIUS_MD)
+                            .overflow_hidden()
                             .bg(p.surface)
                             .border_1()
                             .border_color(if commit_focused {
-                                p.accent_brand.opacity(0.65)
+                                p.accent_brand.opacity(0.68)
                             } else {
-                                p.border_subtle
+                                p.border_strong
                             })
                             .px_2p5()
                             .py_1p5()
@@ -3056,18 +4096,940 @@ impl NiubiaShell {
             })
     }
 
-    fn render_status_bar(&self, snap: &ThreadSnapshot, cx: &Context<Self>) -> impl IntoElement {
+    fn render_usage_view(&self, _window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.lang.t();
         let p = self.palette();
         let mono = cx.theme().mono_font_family.clone();
+        let lang = self.lang;
+
+        let total_tokens: u64 = self.provider_usages.iter().map(|u| u.total_tokens).sum();
+        let total_in: u64 = self.provider_usages.iter().map(|u| u.input_tokens).sum();
+        let total_cached: u64 = self
+            .provider_usages
+            .iter()
+            .map(|u| u.cached_input_tokens)
+            .sum();
+        let total_out: u64 = self.provider_usages.iter().map(|u| u.output_tokens).sum();
+        let total_cost: f64 = self
+            .provider_usages
+            .iter()
+            .filter(|u| u.has_cost)
+            .map(|u| u.cost_usd)
+            .sum();
+        let has_any_cost = self.provider_usages.iter().any(|u| u.has_cost);
+        let any_estimated = self
+            .provider_usages
+            .iter()
+            .any(|u| u.has_cost && u.cost_estimated);
+        let total_turns: u64 = self.provider_usages.iter().map(|u| u.turns).sum();
+        let ready_count = PROVIDERS
+            .iter()
+            .filter(|k| is_binary_available(&self.binaries, **k))
+            .count();
+
+        let mut peak_pct: f64 = 0.0;
+        let mut peak_label = String::from("—");
+        for u in &self.provider_usages {
+            for win in &u.rate_limits {
+                if win.used_percent >= peak_pct {
+                    peak_pct = win.used_percent;
+                    peak_label = format!(
+                        "{} · {}",
+                        provider_display_name(u.provider),
+                        localize_limit_label(&win.label, lang)
+                    );
+                }
+            }
+        }
+
+        let token_sub = if total_in > 0 || total_out > 0 {
+            let (in_lbl, cache_lbl, out_lbl) = match lang {
+                Lang::Zh => ("入", "缓", "出"),
+                Lang::En => ("In", "Cache", "Out"),
+            };
+            if total_cached > 0 {
+                format!(
+                    "{in_lbl} {} · {cache_lbl} {} · {out_lbl} {}",
+                    format_tokens(total_in),
+                    format_tokens(total_cached),
+                    format_tokens(total_out),
+                )
+            } else {
+                format!(
+                    "{in_lbl} {} · {out_lbl} {}",
+                    format_tokens(total_in),
+                    format_tokens(total_out),
+                )
+            }
+        } else {
+            format!("{} {}", format_tokens(total_tokens), t.usage_tokens_unit)
+        };
+
+        let period_label = self.lang.usage_period_label(self.usage_period);
+        let active_period_threads = if self.usage_period == UsagePeriod::All {
+            self.threads.len()
+        } else {
+            self.period_thread_usages.len()
+        };
+
+        let mut ranked_threads: Vec<(&ThreadSnapshot, ThreadUsage)> = self
+            .threads
+            .iter()
+            .filter_map(|snap| {
+                if self.usage_period == UsagePeriod::All {
+                    let usage = self
+                        .period_thread_usages
+                        .get(&snap.id)
+                        .cloned()
+                        .unwrap_or_else(|| snap.usage.clone());
+                    Some((snap, usage))
+                } else {
+                    self.period_thread_usages
+                        .get(&snap.id)
+                        .cloned()
+                        .map(|u| (snap, u))
+                }
+            })
+            .collect();
+        ranked_threads.sort_by(|a, b| {
+            b.1.effective_total_tokens()
+                .cmp(&a.1.effective_total_tokens())
+        });
+
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(p.canvas)
+            .overflow_hidden()
+            .child(self.render_top_glow(p))
+            .child(
+                v_flex()
+                    .id("usage-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .px(px(28.))
+                    .py(px(20.))
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .max_w(px(880.))
+                            .mx_auto()
+                            .gap(px(14.))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_end()
+                                    .justify_between()
+                                    .gap_4()
+                                    .child(
+                                        v_flex()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_size(px(18.))
+                                                    .font_semibold()
+                                                    .text_color(p.text_primary)
+                                                    .child(t.usage_title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .text_color(p.text_muted)
+                                                    .child(t.usage_subtitle),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("usage-refresh-limits")
+                                            .secondary()
+                                            .small()
+                                            .h(px(28.))
+                                            .px_2p5()
+                                            .icon(AssetIcon::RefreshCw)
+                                            .label(t.refresh_limits)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.refresh_usage_limits(window, cx);
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(h_flex().items_center().gap_1p5().children(
+                                        UsagePeriod::ALL.into_iter().map(|period| {
+                                            let selected = self.usage_period == period;
+                                            let lbl = self.lang.usage_period_label(period);
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "usage-period-{}",
+                                                    period.as_str()
+                                                )))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .h(px(28.))
+                                                .px_3()
+                                                .rounded(RADIUS_MD)
+                                                .cursor_pointer()
+                                                .border_1()
+                                                .text_size(px(11.5))
+                                                .line_height(px(14.))
+                                                .when(selected, |el| {
+                                                    el.bg(p.accent_brand.opacity(0.12))
+                                                        .border_color(p.accent_brand.opacity(0.72))
+                                                        .font_medium()
+                                                        .text_color(p.text_primary)
+                                                })
+                                                .when(!selected, |el| {
+                                                    el.bg(p.surface_recessed)
+                                                        .border_color(p.border_subtle)
+                                                        .text_color(p.text_muted)
+                                                        .hover(|s| {
+                                                            s.bg(p.surface_hover)
+                                                                .border_color(p.border_strong)
+                                                                .text_color(p.text_primary)
+                                                        })
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_usage_period(period, cx);
+                                                }))
+                                                .child(lbl)
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(10.5))
+                                            .text_color(p.text_muted.opacity(0.85))
+                                            .child(t.usage_period_live_hint),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .rounded(RADIUS_LG)
+                                    .overflow_hidden()
+                                    .bg(p.surface)
+                                    .border_1()
+                                    .border_color(p.border_subtle)
+                                    .shadow(p.card_shadow())
+                                    .child(self.render_kpi_cell(
+                                        format!("{} · {period_label}", t.kpi_total_tokens),
+                                        format_tokens(total_tokens),
+                                        token_sub,
+                                        None,
+                                        true,
+                                        cx,
+                                    ))
+                                    .child(self.render_kpi_cell(
+                                        format!("{} · {period_label}", t.kpi_total_cost),
+                                        if has_any_cost {
+                                            format_usd(total_cost, any_estimated)
+                                        } else {
+                                            "$0.00".into()
+                                        },
+                                        if self.pricing_status.model_count > 0 {
+                                            self.lang.usage_live_pricing_sub(
+                                                self.pricing_status.model_count,
+                                            )
+                                        } else {
+                                            t.usage_cost_sub.into()
+                                        },
+                                        None,
+                                        true,
+                                        cx,
+                                    ))
+                                    .child(self.render_kpi_cell(
+                                        t.kpi_peak_limit.into(),
+                                        if peak_label == "—" {
+                                            "—".into()
+                                        } else {
+                                            format!("{}%", peak_pct.round() as u64)
+                                        },
+                                        peak_label,
+                                        (peak_pct > 0.0).then_some(peak_pct),
+                                        true,
+                                        cx,
+                                    ))
+                                    .child(self.render_kpi_cell(
+                                        format!("{} · {period_label}", t.kpi_activity),
+                                        format!(
+                                            "{} {} · {} {}",
+                                            active_period_threads,
+                                            t.usage_threads_unit,
+                                            total_turns,
+                                            t.usage_turns_unit
+                                        ),
+                                        format!(
+                                            "{}/{} {}",
+                                            ready_count,
+                                            PROVIDERS.len(),
+                                            t.ready_short
+                                        ),
+                                        None,
+                                        false,
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_size(px(10.5))
+                                            .font_medium()
+                                            .text_color(p.text_muted)
+                                            .child(format!(
+                                                "{} · {period_label}",
+                                                t.usage_agents_section
+                                            )),
+                                    )
+                                    .children(
+                                        self.provider_usages
+                                            .iter()
+                                            .filter(|summary| {
+                                                !self.prefs.agent(summary.provider).hidden
+                                                    || summary.total_tokens > 0
+                                                    || summary.turns > 0
+                                            })
+                                            .map(|summary| {
+                                                self.render_agent_usage_card(summary, cx)
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .pb_4()
+                                    .child(
+                                        div()
+                                            .font_family(mono.clone())
+                                            .text_size(px(10.5))
+                                            .font_medium()
+                                            .text_color(p.text_muted)
+                                            .child(format!(
+                                                "{} · {period_label}",
+                                                t.usage_threads_section
+                                            )),
+                                    )
+                                    .child(if ranked_threads.is_empty() {
+                                        div()
+                                            .w_full()
+                                            .rounded(RADIUS_LG)
+                                            .bg(p.surface)
+                                            .border_1()
+                                            .border_color(p.border_subtle)
+                                            .shadow(p.card_shadow())
+                                            .px_4()
+                                            .py_3()
+                                            .text_size(px(12.))
+                                            .text_color(p.text_muted)
+                                            .child(if self.threads.is_empty() {
+                                                t.usage_no_threads
+                                            } else {
+                                                t.usage_no_period_threads
+                                            })
+                                            .into_any_element()
+                                    } else {
+                                        v_flex()
+                                            .w_full()
+                                            .rounded(RADIUS_LG)
+                                            .overflow_hidden()
+                                            .bg(p.surface)
+                                            .border_1()
+                                            .border_color(p.border_subtle)
+                                            .shadow(p.card_shadow())
+                                            .children(ranked_threads.into_iter().enumerate().map(
+                                                |(idx, (snap, period_usage))| {
+                                                    let kind = ProviderKind::parse(&snap.provider)
+                                                        .unwrap_or(ProviderKind::Codex);
+                                                    let tid = snap.id.clone();
+                                                    let used =
+                                                        period_usage.effective_total_tokens();
+                                                    let ctx_text =
+                                                        if self.usage_period == UsagePeriod::All {
+                                                            match snap.usage.context_limit {
+                                                                Some(lim) if lim > 0 => {
+                                                                    let pct = snap
+                                                                        .usage
+                                                                        .context_percent()
+                                                                        .unwrap_or(0.0);
+                                                                    format!(
+                                                                        "{} / {} ({}%)",
+                                                                        format_tokens(used),
+                                                                        format_tokens(lim),
+                                                                        pct.round() as u64
+                                                                    )
+                                                                }
+                                                                _ => format_tokens(used),
+                                                            }
+                                                        } else {
+                                                            match snap.usage.context_percent() {
+                                                                Some(pct) => format!(
+                                                                    "{} tok · {} {}%",
+                                                                    format_tokens(used),
+                                                                    t.usage_context_short,
+                                                                    pct.round() as u64
+                                                                ),
+                                                                None => format!(
+                                                                    "{} tok",
+                                                                    format_tokens(used)
+                                                                ),
+                                                            }
+                                                        };
+                                                    let cost_text = period_usage
+                                                        .cost_usd
+                                                        .map(|c| {
+                                                            format_usd(
+                                                                c,
+                                                                period_usage.cost_estimated,
+                                                            )
+                                                        })
+                                                        .unwrap_or_else(|| "—".into());
+                                                    h_flex()
+                                                        .id(("usage-thread-row", idx))
+                                                        .w_full()
+                                                        .px_3p5()
+                                                        .py_2()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_3()
+                                                        .cursor_pointer()
+                                                        .when(idx > 0, |el| {
+                                                            el.border_t_1()
+                                                                .border_color(p.border_subtle)
+                                                        })
+                                                        .hover(|s| s.bg(p.surface_hover))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.select_thread(
+                                                                    tid.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            h_flex()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .items_center()
+                                                                .gap_2()
+                                                                .child(provider_icon(
+                                                                    kind,
+                                                                    px(13.),
+                                                                    p.is_dark,
+                                                                    true,
+                                                                ))
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .truncate()
+                                                                        .text_size(px(12.))
+                                                                        .text_color(p.text_primary)
+                                                                        .child(thread_title(snap)),
+                                                                )
+                                                                .when_some(
+                                                                    snap.model.clone(),
+                                                                    |el, m| {
+                                                                        el.child(
+                                                                            div()
+                                                                                .flex_shrink_0()
+                                                                                .font_family(
+                                                                                    mono.clone(),
+                                                                                )
+                                                                                .text_size(px(10.5))
+                                                                                .text_color(
+                                                                                    p.text_muted,
+                                                                                )
+                                                                                .child(m),
+                                                                        )
+                                                                    },
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            h_flex()
+                                                                .flex_shrink_0()
+                                                                .items_center()
+                                                                .gap_3()
+                                                                .font_family(mono.clone())
+                                                                .text_size(px(11.))
+                                                                .child(
+                                                                    div()
+                                                                        .text_color(
+                                                                            p.text_secondary,
+                                                                        )
+                                                                        .child(ctx_text),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .min_w(px(54.))
+                                                                        .text_right()
+                                                                        .text_color(p.accent_brand)
+                                                                        .child(cost_text),
+                                                                ),
+                                                        )
+                                                },
+                                            ))
+                                            .into_any_element()
+                                    }),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_kpi_cell(
+        &self,
+        label: String,
+        value: String,
+        sub: String,
+        bar_pct: Option<f64>,
+        border_right: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.palette();
+        let mono = cx.theme().mono_font_family.clone();
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .px_3p5()
+            .py_3()
+            .gap_1()
+            .when(border_right, |el| {
+                el.border_r_1().border_color(p.border_subtle)
+            })
+            .child(
+                div()
+                    .font_family(mono.clone())
+                    .text_size(px(10.))
+                    .text_color(p.text_muted)
+                    .child(label),
+            )
+            .child(
+                div()
+                    .font_family(mono.clone())
+                    .text_size(px(17.))
+                    .font_semibold()
+                    .text_color(p.text_primary)
+                    .truncate()
+                    .child(value),
+            )
+            .when_some(bar_pct, |el, pct| {
+                el.child(self.render_meter_bar(pct, px(3.)))
+            })
+            .child(
+                div()
+                    .font_family(mono)
+                    .text_size(px(10.5))
+                    .text_color(p.text_muted)
+                    .truncate()
+                    .child(sub),
+            )
+    }
+
+    fn render_agent_usage_card(
+        &self,
+        summary: &ProviderUsageSummary,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.lang.t();
+        let p = self.palette();
+        let mono = cx.theme().mono_font_family.clone();
+        let kind = summary.provider;
+        let available = is_binary_available(&self.binaries, kind);
+
+        let cost_label = if summary.has_cost {
+            format_usd(summary.cost_usd, summary.cost_estimated)
+        } else {
+            "—".to_string()
+        };
+        let cost_tag = if !summary.has_cost {
+            None
+        } else if summary.cost_estimated {
+            Some(t.usage_estimated)
+        } else {
+            Some(t.usage_reported)
+        };
+
+        let breakdown_line = if summary.input_tokens > 0 || summary.output_tokens > 0 {
+            let mut parts = vec![
+                format!("{} {}", t.usage_input, format_tokens(summary.input_tokens)),
+                format!(
+                    "{} {}",
+                    t.usage_output,
+                    format_tokens(summary.output_tokens)
+                ),
+            ];
+            if summary.cached_input_tokens > 0 {
+                parts.insert(
+                    1,
+                    format!(
+                        "{} {}",
+                        t.usage_cached,
+                        format_tokens(summary.cached_input_tokens)
+                    ),
+                );
+            }
+            if summary.reasoning_tokens > 0 {
+                parts.push(format!(
+                    "{} {}",
+                    t.usage_reasoning,
+                    format_tokens(summary.reasoning_tokens)
+                ));
+            }
+            Some(parts.join(" · "))
+        } else if summary.total_tokens > 0 {
+            Some(t.usage_combined_tokens.to_string())
+        } else {
+            None
+        };
+
+        v_flex()
+            .w_full()
+            .rounded(RADIUS_LG)
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border_subtle)
+            .shadow(p.card_shadow())
+            .px_4()
+            .py_3()
+            .gap_2()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(provider_icon(kind, px(16.), p.is_dark, available))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_semibold()
+                                    .text_color(p.text_primary)
+                                    .child(provider_display_name(kind)),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.))
+                                    .rounded(RADIUS_SM)
+                                    .bg(p.surface_recessed)
+                                    .font_family(mono.clone())
+                                    .text_size(px(10.))
+                                    .text_color(if available { p.success } else { p.text_muted })
+                                    .child(if available {
+                                        t.ready_short
+                                    } else {
+                                        t.missing_short
+                                    }),
+                            )
+                            .when_some(summary.plan.clone(), |el, plan| {
+                                el.child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.))
+                                        .rounded(RADIUS_SM)
+                                        .bg(p.accent_brand.opacity(0.14))
+                                        .border_1()
+                                        .border_color(p.accent_brand.opacity(0.30))
+                                        .font_family(mono.clone())
+                                        .text_size(px(10.))
+                                        .text_color(p.accent_brand)
+                                        .child(plan.to_ascii_uppercase()),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .font_family(mono.clone())
+                                    .text_size(px(10.5))
+                                    .text_color(p.text_muted)
+                                    .child(format!(
+                                        "{} {} · {} {}",
+                                        summary.threads,
+                                        t.usage_threads_unit,
+                                        summary.turns,
+                                        t.usage_turns_unit
+                                    )),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_2p5()
+                            .font_family(mono.clone())
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_semibold()
+                                    .text_color(p.text_primary)
+                                    .child(format!("{} tok", format_tokens(summary.total_tokens))),
+                            )
+                            .child(div().text_color(p.border_strong).child("·"))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_semibold()
+                                    .text_color(if summary.has_cost {
+                                        p.accent_brand
+                                    } else {
+                                        p.text_muted
+                                    })
+                                    .child(cost_label),
+                            )
+                            .when_some(cost_tag, |el, tag| {
+                                el.child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(0.5))
+                                        .rounded(RADIUS_SM)
+                                        .bg(p.surface_recessed)
+                                        .text_size(px(9.5))
+                                        .text_color(p.text_muted)
+                                        .child(tag),
+                                )
+                            }),
+                    ),
+            )
+            .when_some(breakdown_line, |el, line| {
+                el.child(
+                    div()
+                        .font_family(mono.clone())
+                        .text_size(px(10.5))
+                        .text_color(p.text_secondary)
+                        .child(line),
+                )
+            })
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .pt_1p5()
+                    .border_t_1()
+                    .border_color(p.border_subtle)
+                    .when(summary.rate_limits.len() == 1, |el| {
+                        let win = &summary.rate_limits[0];
+                        el.child(self.render_limit_window_item(win, cx))
+                    })
+                    .when(summary.rate_limits.len() >= 2, |el| {
+                        el.children(summary.rate_limits.chunks(2).map(|pair| {
+                            h_flex()
+                                .w_full()
+                                .gap_4()
+                                .items_start()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(self.render_limit_window_item(&pair[0], cx)),
+                                )
+                                .child(if let Some(second) = pair.get(1) {
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(self.render_limit_window_item(second, cx))
+                                } else {
+                                    div().flex_1().min_w_0()
+                                })
+                        }))
+                    })
+                    .when(summary.rate_limits.is_empty(), |el| {
+                        let note = if available {
+                            t.usage_probe_codex_note
+                        } else {
+                            t.usage_no_quota_note
+                        };
+                        el.child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(p.text_muted.opacity(0.85))
+                                .child(note),
+                        )
+                    }),
+            )
+    }
+
+    fn render_limit_window_item(
+        &self,
+        win: &RateLimitWindow,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let reset = win
+            .resets_at
+            .map(|ts| format_reset_countdown(ts, self.lang));
+        self.render_limit_row(
+            localize_limit_label(&win.label, self.lang),
+            win.used_percent,
+            reset,
+            cx,
+        )
+    }
+
+    fn render_limit_row(
+        &self,
+        label: String,
+        pct: f64,
+        reset: Option<String>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.palette();
+        let mono = cx.theme().mono_font_family.clone();
+        let pct_color = if pct >= 85.0 {
+            p.danger
+        } else if pct >= 65.0 {
+            p.warning
+        } else {
+            p.text_primary
+        };
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(p.text_secondary)
+                            .child(label),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1()
+                            .font_family(mono)
+                            .text_size(px(10.5))
+                            .child(
+                                div()
+                                    .font_semibold()
+                                    .text_color(pct_color)
+                                    .child(format!("{}%", pct.round() as u64)),
+                            )
+                            .when_some(reset, |el, r| {
+                                el.child(div().text_color(p.border_strong).child("·"))
+                                    .child(div().text_color(p.text_muted).child(r))
+                            }),
+                    ),
+            )
+            .child(self.render_meter_bar(pct, px(4.)))
+    }
+
+    fn render_meter_bar(&self, pct: f64, height: gpui_kit::Pixels) -> impl IntoElement {
+        let p = self.palette();
+        let clamped = pct.clamp(0.0, 100.0);
+        let fill = meter_color(p, clamped);
+        div()
+            .w_full()
+            .h(height)
+            .rounded_full()
+            .bg(p.surface_recessed)
+            .overflow_hidden()
+            .when(clamped > 0.0, |el| {
+                el.child(
+                    div()
+                        .h_full()
+                        .rounded_full()
+                        .w(relative((clamped / 100.0) as f32))
+                        .bg(fill),
+                )
+            })
+    }
+
+    fn render_status_bar(&self, snap: &ThreadSnapshot, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.lang.t();
+        let p = self.palette();
+        let mono = cx.theme().mono_font_family.clone();
+        let provider_kind = ProviderKind::parse(&snap.provider);
         let full_access_label = snap
             .full_access
-            .then(|| ProviderKind::parse(&snap.provider).map(|k| self.lang.full_access_desc(k)))
+            .then(|| provider_kind.map(|k| self.lang.full_access_desc(k)))
             .flatten();
+
+        let used_toks = snap.usage.effective_total_tokens();
+        let ctx_pct = snap.usage.context_percent().unwrap_or(0.0);
+        let tok_text = match snap.usage.context_limit {
+            Some(lim) if lim > 0 => format!(
+                "{} / {} ({}%)",
+                format_tokens(used_toks),
+                format_tokens(lim),
+                ctx_pct.round() as u64
+            ),
+            _ => format!("{} tok", format_tokens(used_toks)),
+        };
+        let cost_text = snap
+            .usage
+            .cost_usd
+            .filter(|&c| c > 0.0)
+            .map(|c| format_usd(c, snap.usage.cost_estimated));
+        let top_rate_limit: Option<&RateLimitWindow> = provider_kind
+            .and_then(|k| self.provider_usage_of(k))
+            .and_then(|u| {
+                let want_gemini = provider_kind == Some(ProviderKind::Antigravity)
+                    && snap
+                        .model
+                        .as_deref()
+                        .map(|m| {
+                            let lower = m.to_ascii_lowercase();
+                            !lower.contains("claude") && !lower.contains("gpt")
+                        })
+                        .unwrap_or(true);
+                let preferred = if want_gemini {
+                    u.rate_limits
+                        .iter()
+                        .filter(|w| w.id.to_ascii_lowercase().starts_with("gemini"))
+                        .max_by(|a, b| {
+                            a.used_percent
+                                .partial_cmp(&b.used_percent)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                } else {
+                    None
+                };
+                preferred.or_else(|| {
+                    u.rate_limits.iter().max_by(|a, b| {
+                        a.used_percent
+                            .partial_cmp(&b.used_percent)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                })
+            });
+        let rate_text = top_rate_limit.map(|w| {
+            format!(
+                "{} {}%",
+                short_limit_label(&w.label, self.lang),
+                w.used_percent.round() as u64
+            )
+        });
+        let rate_pct = top_rate_limit.map(|w| w.used_percent).unwrap_or(0.0);
+        let usage_tip = t.usage_view_tooltip;
 
         h_flex()
             .w_full()
-            .h(px(24.))
+            .h(px(26.))
             .px_3()
             .gap_4()
             .flex_shrink_0()
@@ -3117,9 +5079,56 @@ impl NiubiaShell {
                     .flex_shrink_0()
                     .gap_3()
                     .items_center()
-                    .when_some(self.status_notice.clone(), |el, notice| {
-                        el.child(div().text_color(p.text_secondary).child(notice))
+                    .when_some(self.status_notice.as_ref(), |el, notice| {
+                        el.child(
+                            div()
+                                .text_color(p.text_secondary)
+                                .child(notice.text(self.lang)),
+                        )
                     })
+                    .child(
+                        h_flex()
+                            .id("status-usage-jump")
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded(RADIUS_SM)
+                            .gap_1p5()
+                            .items_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.surface_hover).text_color(p.text_primary))
+                            .tooltip(move |w, cx| Tooltip::new(usage_tip).build(w, cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_usage_view(cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_color(if ctx_pct >= 85.0 {
+                                        p.danger
+                                    } else if ctx_pct >= 65.0 {
+                                        p.warning
+                                    } else {
+                                        p.text_secondary
+                                    })
+                                    .child(tok_text),
+                            )
+                            .when_some(cost_text, |el, cost| {
+                                el.child("·")
+                                    .child(div().text_color(p.accent_brand).child(cost))
+                            })
+                            .when_some(rate_text, |el, rate| {
+                                el.child("·").child(
+                                    div()
+                                        .text_color(if rate_pct >= 85.0 {
+                                            p.danger
+                                        } else if rate_pct >= 65.0 {
+                                            p.warning
+                                        } else {
+                                            p.text_secondary
+                                        })
+                                        .child(rate),
+                                )
+                            }),
+                    )
                     .when_some(full_access_label, |el, desc| {
                         el.child(
                             h_flex()
@@ -3141,9 +5150,33 @@ impl NiubiaShell {
 
 impl Render for NiubiaShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_models_refresh {
+            let active_prov = self
+                .active_snap
+                .as_ref()
+                .and_then(|s| ProviderKind::parse(&s.provider))
+                .unwrap_or(self.draft_provider);
+            let cur_model = self
+                .active_snap
+                .as_ref()
+                .map(|s| s.model.clone())
+                .unwrap_or_else(|| self.draft_model.clone());
+            let cur_effort = self
+                .active_snap
+                .as_ref()
+                .map(|s| s.reasoning_effort.clone())
+                .unwrap_or_else(|| self.draft_effort.clone());
+            self.sync_model_select(active_prov, cur_model.as_deref(), window, cx);
+            let valid =
+                self.sync_effort_select(cur_model.as_deref(), cur_effort.as_deref(), window, cx);
+            if self.selected_id.is_none() {
+                self.draft_effort = valid;
+            }
+        }
         let p = self.palette();
         let active_snap = self.active_snap.as_ref();
-        let show_diff = self.diff_open && active_snap.is_some();
+        let show_diff =
+            !self.usage_open && !self.settings_open && self.diff_open && active_snap.is_some();
         let single_pane = self.sidebar_open && window.viewport_size().width < px(1110.);
 
         v_flex()
@@ -3155,6 +5188,9 @@ impl Render for NiubiaShell {
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.sidebar_open = !this.sidebar_open;
                 cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.toggle_settings_view(window, cx);
             }))
             .size_full()
             .bg(p.canvas)
@@ -3173,21 +5209,31 @@ impl Render for NiubiaShell {
                     .when(self.sidebar_open, |this| {
                         this.child(self.render_sidebar(cx))
                     })
-                    .when(!show_diff || !single_pane, |el| {
-                        el.child(match active_snap {
-                            Some(snap) => self
-                                .render_active_thread(snap, window, cx)
-                                .into_any_element(),
-                            None => self.render_welcome(window, cx).into_any_element(),
-                        })
+                    .when(self.settings_open, |el| {
+                        el.child(self.render_settings_view(window, cx))
                     })
+                    .when(!self.settings_open && self.usage_open, |el| {
+                        el.child(self.render_usage_view(window, cx))
+                    })
+                    .when(
+                        !self.settings_open && !self.usage_open && (!show_diff || !single_pane),
+                        |el| {
+                            el.child(match active_snap {
+                                Some(snap) => self
+                                    .render_active_thread(snap, window, cx)
+                                    .into_any_element(),
+                                None => self.render_welcome(window, cx).into_any_element(),
+                            })
+                        },
+                    )
                     .when(show_diff, |this| {
                         this.child(self.render_diff_drawer(single_pane, window, cx))
                     }),
             )
-            .when_some(active_snap, |el, snap| {
-                el.child(self.render_status_bar(snap, cx))
-            })
+            .when_some(
+                active_snap.filter(|_| !self.usage_open && !self.settings_open),
+                |el, snap| el.child(self.render_status_bar(snap, cx)),
+            )
     }
 }
 
@@ -3232,13 +5278,66 @@ fn branch_name(thread_id: &str) -> String {
     format!("niubia/{}", short_id(thread_id))
 }
 
-fn optional_text(text: &str) -> Option<String> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
+pub(crate) fn build_model_select_items(
+    provider: ProviderKind,
+    default_label: &str,
+    catalog: &[ModelInfo],
+    selected: Option<&str>,
+    is_dark: bool,
+) -> Vec<ModelSelectItem> {
+    let mut items = Vec::with_capacity(catalog.len() + 2);
+    items.push(ModelSelectItem::default_entry(
+        provider,
+        default_label.to_string(),
+        is_dark,
+    ));
+    if let Some(sel) = selected.map(str::trim).filter(|s| !s.is_empty()) {
+        if !catalog.iter().any(|m| m.id.eq_ignore_ascii_case(sel)) {
+            items.push(ModelSelectItem::model_entry(
+                provider,
+                sel.to_string(),
+                is_dark,
+            ));
+        }
     }
+    for m in catalog {
+        items.push(ModelSelectItem::model_entry(
+            provider,
+            m.id.clone(),
+            is_dark,
+        ));
+    }
+    items
+}
+
+pub(crate) fn resolve_effort_for_model(
+    catalog: &[ModelInfo],
+    selected_model: Option<&str>,
+) -> (Vec<String>, Option<String>) {
+    let info = selected_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|sel| catalog.iter().find(|m| m.id.eq_ignore_ascii_case(sel)))
+        .or_else(|| catalog.first());
+    match info {
+        Some(m) => (m.reasoning_levels.clone(), m.default_reasoning.clone()),
+        None => (Vec::new(), None),
+    }
+}
+
+pub(crate) fn build_effort_select_items(
+    lang: Lang,
+    levels: &[String],
+    default_level: Option<&str>,
+) -> Vec<SharedString> {
+    let mut items = Vec::with_capacity(levels.len() + 1);
+    items.push(SharedString::from(
+        lang.effort_default_option(default_level),
+    ));
+    for lvl in levels {
+        items.push(SharedString::from(lang.effort_option(lvl)));
+    }
+    items
 }
 
 fn command_id(prefix: &str) -> String {
@@ -3286,14 +5385,40 @@ fn threads_signature(threads: &[ThreadSnapshot]) -> String {
         .iter()
         .map(|t| {
             format!(
-                "{}|{}|{}|{}|{}|{}|{}",
+                "{}|{}|{}|{}|{}|{}|{}|{}|{:.5}",
                 t.id,
                 t.provider,
                 t.model.as_deref().unwrap_or(""),
                 t.phase,
                 t.full_access,
-                t.messages.len(),
+                t.message_count,
                 t.approval_option_id.is_some(),
+                t.usage.effective_total_tokens(),
+                t.usage.cost_usd.unwrap_or(0.0),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn usages_signature(usages: &[ProviderUsageSummary]) -> String {
+    usages
+        .iter()
+        .map(|u| {
+            let limits = u
+                .rate_limits
+                .iter()
+                .map(|w| format!("{}:{:.1}:{:?}", w.id, w.used_percent, w.resets_at))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                "{}|{}|{:.6}|{}|{:?}|{}",
+                u.provider.as_str(),
+                u.total_tokens,
+                u.cost_usd,
+                u.turns,
+                u.plan,
+                limits
             )
         })
         .collect::<Vec<_>>()
@@ -3306,10 +5431,11 @@ fn snapshot_signature(snap: Option<&ThreadSnapshot>) -> String {
     };
     let msg_len: usize = s.messages.iter().map(|(r, b)| r.len() + b.len()).sum();
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:.6}",
         s.id,
         s.provider,
         s.model.as_deref().unwrap_or(""),
+        s.reasoning_effort.as_deref().unwrap_or(""),
         s.full_access,
         s.phase,
         s.can_rollback,
@@ -3320,5 +5446,154 @@ fn snapshot_signature(snap: Option<&ThreadSnapshot>) -> String {
         s.last_error.as_deref().unwrap_or(""),
         s.restore_result.as_deref().unwrap_or(""),
         s.note.as_deref().unwrap_or(""),
+        s.usage.effective_total_tokens(),
+        s.usage.context_limit.unwrap_or(0),
+        s.usage.cost_usd.unwrap_or(0.0),
     )
+}
+
+fn format_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        let m = n as f64 / 1_000_000.0;
+        if (m - m.round()).abs() < 0.05 {
+            format!("{}M", m.round() as u64)
+        } else {
+            format!("{m:.2}M")
+        }
+    } else if n >= 100_000 {
+        format!("{}K", (n as f64 / 1_000.0).round() as u64)
+    } else if n >= 1_000 {
+        format!("{:.1}K", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn format_usd(amount: f64, estimated: bool) -> String {
+    let prefix = if estimated { "~$" } else { "$" };
+    if amount > 0.0 && amount < 0.01 {
+        format!("{prefix}{amount:.3}")
+    } else {
+        format!("{prefix}{amount:.2}")
+    }
+}
+
+fn format_reset_countdown(resets_at: u64, lang: Lang) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let t = lang.t();
+    if resets_at <= now {
+        return t.usage_resets_soon.to_string();
+    }
+    let rem = resets_at - now;
+    match lang {
+        Lang::Zh => {
+            let span = if rem >= 86_400 {
+                let days = rem / 86_400;
+                let hours = (rem % 86_400) / 3_600;
+                format!("{days}天 {hours}小时")
+            } else if rem >= 3_600 {
+                let hours = rem / 3_600;
+                let mins = (rem % 3_600) / 60;
+                format!("{hours}小时 {mins}分钟")
+            } else {
+                let mins = (rem / 60).max(1);
+                format!("{mins}分钟")
+            };
+            format!("{span}{}", t.usage_resets_in)
+        }
+        Lang::En => {
+            let span = if rem >= 86_400 {
+                let days = rem / 86_400;
+                let hours = (rem % 86_400) / 3_600;
+                format!("{days}d {hours}h")
+            } else if rem >= 3_600 {
+                let hours = rem / 3_600;
+                let mins = (rem % 3_600) / 60;
+                format!("{hours}h {mins}m")
+            } else {
+                let mins = (rem / 60).max(1);
+                format!("{mins}m")
+            };
+            format!("Resets in {span}")
+        }
+    }
+}
+
+fn localize_limit_label(raw: &str, lang: Lang) -> String {
+    match (lang, raw) {
+        (Lang::Zh, "5h Session") => "5小时会话限额".into(),
+        (Lang::Zh, "Weekly") => "每周限额".into(),
+        (Lang::Zh, "Monthly") => "月度限额".into(),
+        (Lang::Zh, "Monthly Credits") => "月度额度".into(),
+        (Lang::Zh, "Subscription") => "订阅配额".into(),
+        (Lang::Zh, "Rate Limit") => "触发速率限额".into(),
+        (Lang::Zh, other) => {
+            let mut s = other
+                .replace("Claude & GPT (shared)", "Claude & GPT")
+                .replace("Coding Plan", "编码套餐")
+                .replace("· Weekly", "· 每周额度")
+                .replace("· Monthly", "· 月度额度")
+                .replace("· 5h", "· 5小时额度")
+                .replace("· 5-hour", "· 5小时额度")
+                .replace("· Quota", "· 配额");
+            if let Some(rest) = s.strip_prefix("Credits · ") {
+                s = format!("月度积分 · {rest}");
+            } else if let Some(rest) = s.strip_prefix("Trial · ") {
+                s = format!("试用积分 · {rest}");
+            } else if let Some(rest) = s.strip_prefix("Bonus (") {
+                s = format!("赠送积分 ({rest}");
+            } else if let Some(rest) = s.strip_prefix("MCP Monthly") {
+                s = format!("MCP 月度配额{rest}");
+            }
+            s
+        }
+        _ => raw.replace("Claude & GPT (shared)", "Claude & GPT"),
+    }
+}
+
+fn short_limit_label(raw: &str, lang: Lang) -> &'static str {
+    if raw.contains("Weekly") {
+        return match lang {
+            Lang::Zh => "周",
+            Lang::En => "7d",
+        };
+    }
+    if raw.contains("5h") || raw.contains("5-hour") {
+        return "5h";
+    }
+    if raw.starts_with("Bonus") {
+        return match lang {
+            Lang::Zh => "赠额",
+            Lang::En => "bonus",
+        };
+    }
+    if raw.starts_with("Credits") || raw.starts_with("Trial") {
+        return match lang {
+            Lang::Zh => "积分",
+            Lang::En => "cr",
+        };
+    }
+    if raw.starts_with("MCP") {
+        return "MCP";
+    }
+    match (lang, raw) {
+        (Lang::Zh, "Monthly" | "Monthly Credits") => "月",
+        (Lang::En, "Monthly" | "Monthly Credits") => "30d",
+        (Lang::Zh, "Subscription") => "订阅",
+        (Lang::En, "Subscription") => "sub",
+        _ => "lim",
+    }
+}
+
+fn meter_color(p: Palette, pct: f64) -> Hsla {
+    if pct >= 85.0 {
+        p.danger
+    } else if pct >= 65.0 {
+        p.warning
+    } else {
+        p.success
+    }
 }

@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 fn main() {
     log_argv();
     let args: Vec<String> = env::args().skip(1).collect();
-    let kind = if args.iter().any(|arg| arg == "--stdio") {
+    let kind = if args.iter().any(|arg| arg == "--input-format") {
+        "claude"
+    } else if args.iter().any(|arg| arg == "--stdio") {
         "zcode"
     } else if args == ["app-server".to_string()] {
         "codex"
@@ -19,15 +21,168 @@ fn main() {
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
     match kind {
+        "claude" => serve_claude(&mut lines, &args),
         "codex" => serve_codex(&mut lines),
         "zcode" => serve_zcode(&mut lines),
-        _ => serve_acp(&mut lines),
+        _ => serve_acp(&mut lines, &args),
     }
 }
 
-fn serve_acp(lines: &mut impl Iterator<Item = io::Result<String>>) {
+fn serve_claude(lines: &mut impl Iterator<Item = io::Result<String>>, args: &[String]) {
+    let mut turns = 0u32;
+    let mut bypass_permissions = args
+        .windows(2)
+        .any(|w| w[0] == "--permission-mode" && w[1] == "bypassPermissions");
+    let fail_prompt_after = env_u32("NIUBIA_FAIL_PROMPT_AFTER");
+    while let Some(msg) = read_json(lines) {
+        let kind = msg.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "control_request" => {
+                let rid = msg
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("req-1");
+                let subtype = msg
+                    .pointer("/request/subtype")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if subtype == "set_permission_mode" {
+                    bypass_permissions = msg.pointer("/request/mode").and_then(Value::as_str)
+                        == Some("bypassPermissions");
+                }
+                let body = match subtype {
+                    "initialize" => json!({
+                        "commands": [],
+                        "models": [
+                            {
+                                "value": "claude-opus-5-5",
+                                "displayName": "Opus 5.5",
+                                "supportsEffort": true,
+                                "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]
+                            },
+                            {
+                                "value": "claude-sonnet-4-6",
+                                "displayName": "Sonnet 4.6",
+                                "supportsEffort": true,
+                                "supportedEffortLevels": ["low", "medium", "high", "max"]
+                            }
+                        ],
+                        "account": {
+                            "subscriptionType": "max",
+                            "authMethod": "claude.ai"
+                        }
+                    }),
+                    "get_usage" => json!({
+                        "subscription_type": "max",
+                        "rate_limits": {
+                            "five_hour": { "utilization": 18.0, "resets_at": "2026-12-01T12:00:00Z" },
+                            "seven_day": { "utilization": 7.5, "resets_at": "2026-12-07T00:00:00Z" }
+                        }
+                    }),
+                    _ => json!({}),
+                };
+                send(&json!({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "success",
+                        "request_id": rid,
+                        "response": body
+                    }
+                }));
+            }
+            "user" => {
+                turns += 1;
+                let session_id = msg
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("claude-sess-1");
+                let text = msg
+                    .pointer("/message/content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if fail_prompt_after.is_some_and(|limit| turns > limit) {
+                    send(&json!({
+                        "type": "result",
+                        "subtype": "error_during_execution",
+                        "is_error": true,
+                        "session_id": session_id,
+                        "result": "claude prompt failed"
+                    }));
+                    continue;
+                }
+                if !bypass_permissions && wants_approval(text) {
+                    send(&json!({
+                        "type": "control_request",
+                        "request_id": "perm-9177",
+                        "request": {
+                            "subtype": "can_use_tool",
+                            "tool_name": "Bash",
+                            "input": {"command": "echo hi"},
+                            "tool_use_id": "toolu_01test"
+                        }
+                    }));
+                    while let Some(next) = read_json(lines) {
+                        if next.get("type").and_then(Value::as_str) == Some("control_response")
+                            && next.pointer("/response/request_id").and_then(Value::as_str)
+                                == Some("perm-9177")
+                        {
+                            break;
+                        }
+                    }
+                }
+                if text.contains("STALL") {
+                    wait_release();
+                }
+                for part in ["aa", "bb", "cc", &format!("echo:{text}")] {
+                    send(&json!({
+                        "type": "stream_event",
+                        "event": {
+                            "type": "content_block_delta",
+                            "delta": { "type": "text_delta", "text": part }
+                        },
+                        "session_id": session_id
+                    }));
+                }
+                send(&json!({
+                    "type": "rate_limit_event",
+                    "rate_limit_info": {
+                        "status": "allowed",
+                        "resetsAt": 1893456000_u64,
+                        "rateLimitType": "five_hour",
+                        "utilization": 0.22
+                    },
+                    "session_id": session_id
+                }));
+                send(&json!({
+                    "type": "result",
+                    "subtype": "success",
+                    "is_error": false,
+                    "uuid": format!("turn-claude-{turns}"),
+                    "session_id": session_id,
+                    "result": format!("aabbcc echo:{text}"),
+                    "total_cost_usd": 0.042,
+                    "usage": {
+                        "input_tokens": 1_200,
+                        "cache_read_input_tokens": 8_000,
+                        "cache_creation_input_tokens": 800,
+                        "output_tokens": 1_500
+                    },
+                    "modelUsage": {
+                        "claude-opus-4-6": { "contextWindow": 1_000_000 }
+                    }
+                }));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn serve_acp(lines: &mut impl Iterator<Item = io::Result<String>>, args: &[String]) {
+    let is_grok = args.iter().any(|arg| arg == "agent");
+    let is_antigravity = args.iter().any(|arg| arg == "--gemini-dir");
     let mut session_count = 0u32;
     let mut prompt_count = 0u32;
+    let mut cumulative_used = 0u64;
     let fail_after = env_u32("NIUBIA_FAIL_NEW_AFTER");
     let fail_prompt_after = env_u32("NIUBIA_FAIL_PROMPT_AFTER");
     while let Some(msg) = read_json(lines) {
@@ -54,14 +209,15 @@ fn serve_acp(lines: &mut impl Iterator<Item = io::Result<String>>) {
                     continue;
                 }
                 let text = text_from(&msg["params"]["prompt"]);
-                if text.contains("PLEASE_APPROVE") {
+                let session_id = msg["params"]["sessionId"].as_str().unwrap_or("sess-1");
+                if wants_approval(&text) {
                     let option = format!("opt-{}", std::process::id());
                     send(&json!({
                         "jsonrpc": "2.0",
                         "id": 9177,
                         "method": "session/request_permission",
                         "params": {
-                            "sessionId": msg["params"]["sessionId"],
+                            "sessionId": session_id,
                             "options": [{
                                 "optionId": option,
                                 "name": "Allow once",
@@ -83,9 +239,58 @@ fn serve_acp(lines: &mut impl Iterator<Item = io::Result<String>>) {
                         "jsonrpc": "2.0",
                         "method": "session/update",
                         "params": {
+                            "sessionId": session_id,
                             "update": {
                                 "sessionUpdate": "agent_message_chunk",
                                 "content": {"type": "text", "text": part}
+                            }
+                        }
+                    }));
+                }
+                if is_grok {
+                    cumulative_used += 14_500;
+                    send(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "turn_completed",
+                                "usage": {
+                                    "inputTokens": 12_000,
+                                    "cachedReadTokens": 4_000,
+                                    "outputTokens": 2_500,
+                                    "reasoningTokens": 600,
+                                    "costUsdTicks": 350_000_000
+                                }
+                            }
+                        }
+                    }));
+                    send(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "usage_update",
+                                "used": cumulative_used,
+                                "size": 256_000
+                            }
+                        }
+                    }));
+                } else {
+                    cumulative_used += 18_400;
+                    let window = if is_antigravity { 1_000_000 } else { 200_000 };
+                    send(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "usage_update",
+                                "used": cumulative_used,
+                                "size": window,
+                                "cost": { "amount": 0.045, "currency": "USD" }
                             }
                         }
                     }));
@@ -105,20 +310,34 @@ fn serve_acp(lines: &mut impl Iterator<Item = io::Result<String>>) {
 
 fn serve_codex(lines: &mut impl Iterator<Item = io::Result<String>>) {
     let mut threads = 0u32;
+    let mut turns = 0u64;
     while let Some(msg) = read_json(lines) {
         let method = msg["method"].as_str().unwrap_or("");
         let id = msg.get("id").cloned();
         match method {
             "initialize" => send(&ok(id, json!({"userAgent": "niubia-fake"}), false)),
+            "account/rateLimits/read" => send(&ok(
+                id,
+                json!({
+                    "rateLimits": {
+                        "limitId": "codex",
+                        "planType": "pro",
+                        "primary": { "usedPercent": 24.0, "windowDurationMins": 300, "resetsAt": 1893456000 },
+                        "secondary": { "usedPercent": 11.0, "windowDurationMins": 10080, "resetsAt": 1893974400 }
+                    }
+                }),
+                false,
+            )),
             "thread/start" | "thread/resume" => {
                 threads += 1;
                 let thread_id = format!("thr-{threads}");
                 send(&ok(id, json!({"thread": {"id": thread_id}}), false));
             }
             "turn/start" => {
+                turns += 1;
                 let text = text_from(&msg["params"]["input"]);
                 let thread_id = msg["params"]["threadId"].as_str().unwrap_or("thr-1");
-                if text.contains("PLEASE_APPROVE") {
+                if wants_approval(&text) {
                     let option = format!("opt-{}", std::process::id());
                     send(&json!({
                         "id": 9177,
@@ -143,11 +362,35 @@ fn serve_codex(lines: &mut impl Iterator<Item = io::Result<String>>) {
                         "params": {"threadId": thread_id, "delta": part}
                     }));
                 }
+                let input_toks = 22_000 * turns;
+                let cached_toks = 9_500 * turns;
+                let output_toks = 2_800 * turns;
+                let reasoning_toks = 700 * turns;
+                send(&json!({
+                    "method": "thread/tokenUsage/updated",
+                    "params": {
+                        "threadId": thread_id,
+                        "tokenUsage": {
+                            "modelContextWindow": 258_400,
+                            "total": {
+                                "inputTokens": input_toks,
+                                "cachedInputTokens": cached_toks,
+                                "outputTokens": output_toks,
+                                "reasoningOutputTokens": reasoning_toks,
+                                "totalTokens": input_toks + output_toks
+                            }
+                        }
+                    }
+                }));
                 send(&json!({
                     "method": "turn/completed",
-                    "params": {"threadId": thread_id, "turn": {"id": "turn-1"}}
+                    "params": {"threadId": thread_id, "turn": {"id": format!("turn-{turns}")}}
                 }));
-                send(&ok(id, json!({"turn": {"id": "turn-1"}}), false));
+                send(&ok(
+                    id,
+                    json!({"turn": {"id": format!("turn-{turns}")}}),
+                    false,
+                ));
             }
             "thread/revert" => {
                 if env::var("NIUBIA_REVERT_FAIL").ok().as_deref() == Some("1") {
@@ -186,7 +429,7 @@ fn serve_zcode(lines: &mut impl Iterator<Item = io::Result<String>>) {
             }
             "session/send" => {
                 let text = text_from(&msg["params"]["content"]);
-                if text.contains("PLEASE_APPROVE") {
+                if wants_approval(&text) {
                     let option = format!("opt-{}", std::process::id());
                     send(&json!({
                         "id": 9177,
@@ -212,7 +455,17 @@ fn serve_zcode(lines: &mut impl Iterator<Item = io::Result<String>>) {
                         "params": {"type": "message", "text": part}
                     }));
                 }
-                send(&json!({"method": "event", "params": {"type": "turn-complete"}}));
+                send(&json!({
+                    "method": "event",
+                    "params": {
+                        "type": "turn-complete",
+                        "usage": {
+                            "input_tokens": 9_600,
+                            "output_tokens": 1_800,
+                            "context_window": 128_000
+                        }
+                    }
+                }));
             }
             "session/stop" => {}
             _ => {
@@ -293,6 +546,10 @@ fn wait_release() {
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn wants_approval(text: &str) -> bool {
+    !text.contains("\nassistant:") && text.contains("PLEASE_APPROVE")
 }
 
 fn env_u32(name: &str) -> Option<u32> {

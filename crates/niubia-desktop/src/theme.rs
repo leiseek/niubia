@@ -1,7 +1,14 @@
 use gpui_kit::{
     component::{Theme, ThemeMode},
-    point, px, rgb, App, BoxShadow, Hsla, SharedString, Window,
+    point, px, rgb, App, BoxShadow, Hsla, Pixels, SharedString, Window,
 };
+
+// Balanced micro-radius scale: softens 0px edges without becoming bubbly.
+pub const RADIUS_XS: Pixels = px(3.);
+pub const RADIUS_SM: Pixels = px(4.);
+pub const RADIUS_MD: Pixels = px(6.);
+pub const RADIUS_LG: Pixels = px(8.);
+pub const RADIUS_COMPOSER: Pixels = px(10.);
 
 #[derive(Clone, Copy)]
 pub struct Palette {
@@ -16,7 +23,6 @@ pub struct Palette {
     pub user_bubble: Hsla,
     pub border_subtle: Hsla,
     pub border_strong: Hsla,
-    pub top_highlight: Hsla,
     pub text_primary: Hsla,
     pub text_secondary: Hsla,
     pub text_muted: Hsla,
@@ -44,7 +50,6 @@ impl Palette {
                 user_bubble: hex(0x14161B),
                 border_subtle: hexa(0xFFFFFF, 0.055),
                 border_strong: hexa(0xFFFFFF, 0.105),
-                top_highlight: hexa(0xFFFFFF, 0.08),
                 text_primary: hex(0xECEEF3),
                 text_secondary: hex(0xA6ACB9),
                 text_muted: hex(0x666C7B),
@@ -69,7 +74,6 @@ impl Palette {
                 user_bubble: hex(0xEFEFE9),
                 border_subtle: hexa(0x14151A, 0.075),
                 border_strong: hexa(0x14151A, 0.145),
-                top_highlight: hexa(0xFFFFFF, 0.90),
                 text_primary: hex(0x14151A),
                 text_secondary: hex(0x4B505C),
                 text_muted: hex(0x767C89),
@@ -84,6 +88,44 @@ impl Palette {
         }
     }
 
+    pub fn card_shadow(&self) -> Vec<BoxShadow> {
+        if self.is_dark {
+            vec![
+                BoxShadow {
+                    color: hexa(0xFFFFFF, 0.035),
+                    offset: point(px(0.), px(1.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(0.),
+                    inset: true,
+                },
+                BoxShadow {
+                    color: hexa(0x000000, 0.24),
+                    offset: point(px(0.), px(3.)),
+                    blur_radius: px(10.),
+                    spread_radius: px(-4.),
+                    inset: false,
+                },
+            ]
+        } else {
+            vec![
+                BoxShadow {
+                    color: hexa(0x14151A, 0.045),
+                    offset: point(px(0.), px(2.)),
+                    blur_radius: px(8.),
+                    spread_radius: px(-3.),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: hexa(0x14151A, 0.03),
+                    offset: point(px(0.), px(1.)),
+                    blur_radius: px(2.),
+                    spread_radius: px(0.),
+                    inset: false,
+                },
+            ]
+        }
+    }
+
     pub fn composer_shadow(&self) -> Vec<BoxShadow> {
         if self.is_dark {
             vec![
@@ -95,9 +137,9 @@ impl Palette {
                     inset: true,
                 },
                 BoxShadow {
-                    color: hexa(0x000000, 0.48),
-                    offset: point(px(0.), px(10.)),
-                    blur_radius: px(26.),
+                    color: hexa(0x000000, 0.50),
+                    offset: point(px(0.), px(12.)),
+                    blur_radius: px(28.),
                     spread_radius: px(-8.),
                     inset: false,
                 },
@@ -105,22 +147,65 @@ impl Palette {
         } else {
             vec![
                 BoxShadow {
-                    color: hexa(0x14151A, 0.06),
-                    offset: point(px(0.), px(6.)),
-                    blur_radius: px(16.),
+                    color: hexa(0x14151A, 0.07),
+                    offset: point(px(0.), px(8.)),
+                    blur_radius: px(20.),
                     spread_radius: px(-6.),
                     inset: false,
                 },
                 BoxShadow {
-                    color: hexa(0x14151A, 0.04),
+                    color: hexa(0x14151A, 0.045),
                     offset: point(px(0.), px(1.)),
-                    blur_radius: px(2.),
+                    blur_radius: px(3.),
                     spread_radius: px(0.),
                     inset: false,
                 },
             ]
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypographyPrefs {
+    pub font_size: u16,
+    pub mono_font: Option<String>,
+    pub mono_font_size: u16,
+}
+
+impl Default for TypographyPrefs {
+    fn default() -> Self {
+        Self {
+            font_size: 13,
+            mono_font: None,
+            mono_font_size: 12,
+        }
+    }
+}
+
+const CURATED_MONO_FONTS: &[&str] = &[
+    "Cascadia Mono",
+    "Cascadia Code",
+    "JetBrains Mono",
+    "Fira Code",
+    "Sarasa Mono SC",
+    "Source Code Pro",
+    "IBM Plex Mono",
+    "Consolas",
+    "Courier New",
+];
+
+pub fn available_mono_fonts(cx: &App) -> Vec<String> {
+    let installed = cx.text_system().all_font_names();
+    let mut out = Vec::new();
+    for candidate in CURATED_MONO_FONTS {
+        if let Some(exact) = installed
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(candidate))
+        {
+            out.push(exact.to_string());
+        }
+    }
+    out
 }
 
 fn pick_installed_font(cx: &App, preferred: &[&str], fallback: &str) -> SharedString {
@@ -137,39 +222,67 @@ fn pick_installed_font(cx: &App, preferred: &[&str], fallback: &str) -> SharedSt
 }
 
 pub fn apply_theme(mode: ThemeMode, window: Option<&mut Window>, cx: &mut App) {
+    apply_theme_with_typography(mode, &TypographyPrefs::default(), window, cx);
+}
+
+pub fn apply_theme_with_typography(
+    mode: ThemeMode,
+    typo: &TypographyPrefs,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) {
     Theme::change(mode, window, cx);
     let is_dark = mode.is_dark();
     let p = Palette::of(is_dark);
 
+    // Microsoft YaHei UI has symmetric DirectWrite OS/2 vertical metrics (+0.06px vs +1.67px
+    // downward bias in Noto/Source Han Sans SC), keeping CJK & Latin vertically centered in buttons.
     let sans_font = pick_installed_font(
         cx,
         &[
-            "Noto Sans SC",
-            "Source Han Sans SC",
+            "Microsoft YaHei UI",
             "Segoe UI Variable Text",
             "Segoe UI",
-            "Microsoft YaHei UI",
+            "Noto Sans SC",
+            "Source Han Sans SC",
         ],
         "Segoe UI",
     );
-    let mono_font = pick_installed_font(
-        cx,
-        &[
-            "Cascadia Mono",
-            "Cascadia Code",
-            "JetBrains Mono",
-            "Consolas",
-        ],
-        "Consolas",
-    );
+    let mono_font = typo
+        .mono_font
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| pick_installed_font(cx, &[s], "Consolas"))
+        .unwrap_or_else(|| {
+            pick_installed_font(
+                cx,
+                &[
+                    "Cascadia Mono",
+                    "Cascadia Code",
+                    "JetBrains Mono",
+                    "Consolas",
+                ],
+                "Consolas",
+            )
+        });
+    let font_size = typo.font_size.clamp(11, 16) as f32;
+    let mono_size = typo.mono_font_size.clamp(10, 15) as f32;
 
     Theme::update(cx, |theme| {
         theme.font_family = sans_font;
         theme.mono_font_family = mono_font;
-        theme.font_size = px(13.);
-        theme.mono_font_size = px(12.);
-        theme.radius = px(0.);
-        theme.radius_lg = px(0.);
+        theme.font_size = px(font_size);
+        theme.mono_font_size = px(mono_size);
+        theme.radius = RADIUS_MD;
+        theme.radius_lg = RADIUS_LG;
+        theme.window_radius = RADIUS_LG;
+        theme.focus_ring = false;
+        theme.notification.margins.top = px(48.);
+        theme.notification.margins.right = px(14.);
+        theme.notification.margins.bottom = px(14.);
+        theme.notification.margins.left = px(14.);
+        theme.notification.width = px(328.);
 
         theme.colors.background = p.canvas;
         theme.colors.foreground = p.text_primary;
@@ -184,7 +297,7 @@ pub fn apply_theme(mode: ThemeMode, window: Option<&mut Window>, cx: &mut App) {
         theme.colors.status_bar = p.status_bar;
         theme.colors.status_bar_border = p.border_subtle;
 
-        theme.colors.border = p.border_subtle;
+        theme.colors.border = p.border_strong;
         theme.colors.input = p.border_strong;
         theme.colors.ring = p.accent_brand;
         theme.colors.caret = p.accent_brand;
@@ -246,6 +359,7 @@ pub fn apply_theme(mode: ThemeMode, window: Option<&mut Window>, cx: &mut App) {
         theme.colors.danger = p.danger;
         theme.colors.info = p.info;
     });
+    crate::apply_windows_chrome(is_dark);
 }
 
 #[inline]

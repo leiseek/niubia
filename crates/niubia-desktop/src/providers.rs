@@ -4,8 +4,9 @@ use niubia_core::ProviderKind;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-pub const PROVIDERS: [ProviderKind; 5] = [
+pub const PROVIDERS: [ProviderKind; 6] = [
     ProviderKind::Codex,
+    ProviderKind::Claude,
     ProviderKind::Grok,
     ProviderKind::Kiro,
     ProviderKind::Antigravity,
@@ -15,6 +16,7 @@ pub const PROVIDERS: [ProviderKind; 5] = [
 pub fn provider_display_name(kind: ProviderKind) -> &'static str {
     match kind {
         ProviderKind::Codex => "Codex",
+        ProviderKind::Claude => "Claude",
         ProviderKind::Grok => "Grok",
         ProviderKind::Kiro => "Kiro",
         ProviderKind::Antigravity => "Antigravity",
@@ -25,6 +27,7 @@ pub fn provider_display_name(kind: ProviderKind) -> &'static str {
 pub fn provider_short_badge(kind: ProviderKind) -> &'static str {
     match kind {
         ProviderKind::Codex => "CX",
+        ProviderKind::Claude => "CL",
         ProviderKind::Grok => "GK",
         ProviderKind::Kiro => "KR",
         ProviderKind::Antigravity => "AG",
@@ -36,6 +39,7 @@ pub fn provider_accent(kind: ProviderKind, is_dark: bool) -> Hsla {
     if is_dark {
         match kind {
             ProviderKind::Codex => hex(0x34D399),
+            ProviderKind::Claude => hex(0xD97757),
             ProviderKind::Grok => hex(0x60A5FA),
             ProviderKind::Kiro => hex(0xA78BFA),
             ProviderKind::Antigravity => hex(0x38BDF8),
@@ -44,6 +48,7 @@ pub fn provider_accent(kind: ProviderKind, is_dark: bool) -> Hsla {
     } else {
         match kind {
             ProviderKind::Codex => hex(0x059669),
+            ProviderKind::Claude => hex(0xC45D3B),
             ProviderKind::Grok => hex(0x2563EB),
             ProviderKind::Kiro => hex(0x7C3AED),
             ProviderKind::Antigravity => hex(0x0284C7),
@@ -55,6 +60,7 @@ pub fn provider_accent(kind: ProviderKind, is_dark: bool) -> Hsla {
 pub fn full_access_mechanism(kind: ProviderKind) -> &'static str {
     match kind {
         ProviderKind::Codex => "danger-full-access",
+        ProviderKind::Claude => "bypassPermissions",
         ProviderKind::Grok => "--always-approve",
         ProviderKind::Kiro => "Autopilot",
         ProviderKind::Antigravity => "--dangerously-skip-permissions",
@@ -66,12 +72,32 @@ pub fn provider_index(kind: ProviderKind) -> usize {
     PROVIDERS.iter().position(|item| *item == kind).unwrap_or(0)
 }
 
-pub fn resolve_binaries() -> HashMap<ProviderKind, PathBuf> {
+pub fn auto_detect_binary(kind: ProviderKind) -> Option<PathBuf> {
+    if kind == ProviderKind::Claude {
+        return niubia_core::resolve_claude_native_binary(None);
+    }
+    find_on_path(kind.command_name())
+}
+
+pub fn resolve_binaries_with_overrides(
+    overrides: &HashMap<ProviderKind, String>,
+) -> HashMap<ProviderKind, PathBuf> {
     PROVIDERS
         .into_iter()
         .map(|kind| {
-            let name = kind.command_name();
-            let path = find_on_path(name).unwrap_or_else(|| PathBuf::from(format!("{name}.exe")));
+            let custom = overrides
+                .get(&kind)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let path = match custom {
+                Some(p) if kind == ProviderKind::Claude => {
+                    niubia_core::resolve_claude_native_binary(Some(&p)).unwrap_or(p)
+                }
+                Some(p) => p,
+                None => auto_detect_binary(kind)
+                    .unwrap_or_else(|| PathBuf::from(format!("{}.exe", kind.command_name()))),
+            };
             (kind, path)
         })
         .collect()
