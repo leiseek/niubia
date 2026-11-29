@@ -1462,7 +1462,7 @@
           tab_agents: "品牌 Logo 与模型",
           tab_usage: "用量与配额看板",
           tab_settings: "本地设置中心",
-          showcase_meta: "v0.2.0 实机截图 · 切换顶部日/夜图标同步预览双主题",
+          showcase_meta: "v0.2.0 实机截图 · 同步联动中/英语言与深/浅双主题",
           agents_kicker: "01 / LOCAL AGENT MATRIX",
           agents_title: "直接驱动你本机的 6 个编码代理",
           agents_desc: "不劫持密钥，不内置登录 WebView，不伪造权限模式。你只需在 PATH 中安装并登录各厂商官方 CLI，Niubia 按真实协议边界调度，并支持各模型独立思考强度与实时配额探测。",
@@ -1529,7 +1529,7 @@
           tab_agents: "Brand Logos & Models",
           tab_usage: "Usage & Quotas",
           tab_settings: "Local Settings",
-          showcase_meta: "v0.2.0 live captures · Toggle theme above to preview dark & light",
+          showcase_meta: "v0.2.0 live captures · Synced with CN/EN & Dark/Light",
           agents_kicker: "01 / LOCAL AGENT MATRIX",
           agents_title: "Drive 6 local coding CLIs directly",
           agents_desc: "No credential proxying, no embedded login webviews, no fake permission modes. Install and authenticate each vendor CLI on PATH and Niubia speaks its native protocol with adaptive thinking effort and live quota probes.",
@@ -1600,7 +1600,8 @@
       };
 
       function updateImage() {
-        img.src = "./images/" + state.view + "-" + state.theme + ".png";
+        const langSuffix = state.lang === "en" ? "-en" : "";
+        img.src = "./images/" + state.view + langSuffix + "-" + state.theme + ".png";
       }
 
       function applyTheme(next) {
@@ -1630,6 +1631,7 @@
           const k = el.getAttribute("data-i18n-html");
           if (dict[k]) el.innerHTML = dict[k];
         });
+        updateImage();
       }
 
       tabs.forEach((btn) => {
